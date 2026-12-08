@@ -134,7 +134,7 @@ CREATE TABLE search_index(           -- 标题/域名 token 的 HMAC-SHA256（HK
 
 ### A5.7 加密离线备份
 
-- `agentkey backup export <file>`（需批准）：`.akbackup` = JSON 头 `{format, version, createdAt, createdBy, itemCount, kdf}` + AES-256-GCM 密文；密钥 = PBKDF2-SHA256(600k, 备份口令 ≥ 12 字符)；**AAD 覆盖头部字段**，改头即失败。
+- `agentkey backup export <file>`（需批准）：`.akbackup` = JSON 头 `{format, version, createdAt, createdBy, itemCount, kdf}` + AES-256-GCM 密文；新备份密钥 = Argon2id（64 MiB，t=3，p=4，备份口令 ≥ 12 字符）。旧的 PBKDF2-HMAC-SHA256 备份仍可按头里的算法恢复，文件本身不改写。**AAD 覆盖头部字段**，改头即失败。
 - `agentkey backup restore <file>`（需批准）：口令错误 / 文件被改 → 拒绝；按条目 ID 合并（不存在则新增，备份更新则覆盖）。
 - 备份是脱离所有设备和网络的最后防线（家里失火、全部设备丢失）。
 
@@ -148,7 +148,7 @@ CREATE TABLE search_index(           -- 标题/域名 token 的 HMAC-SHA256（HK
 | **家庭节点被攻破** | 节点持有全部同步密钥和副本 | 节点和你的 Mac 一样敏感：开 FileVault、仅你的账户、强登录密码、保持系统更新、不对公网开放端口（用 Tailscale/WireGuard）。节点无法绕过其它设备的生物识别审批去释放秘密给 Agent，也不能取消撤销；被攻破后从另一台设备撤销它，选一台新节点重新配对。残余：被攻破期间的数据视为泄露。 |
 | **被撤销设备重放旧 TrustState** | 试图“取消撤销” | 撤销粘性合并，旧状态不能覆盖。 |
 | **恶意已配对设备** | 推送垃圾或删除 | 删除只是墓碑 + 历史可恢复；审计记录来源设备；撤销该设备。 |
-| **备份文件泄露** | 离线暴力破解 | PBKDF2 600k + 口令长度下限；建议用生成的长口令单独保存。 |
+| **备份文件泄露** | 离线暴力破解 | 新备份为 Argon2id（64 MiB，t=3，p=4）+ 口令长度下限；旧 PBKDF2-HMAC-SHA256 备份仍按原头恢复且不改写。建议用生成的长口令单独保存。 |
 
 ### A5.10 跨网络 / NAT 穿透（ICE 式候选竞速，无自有服务器）
 
