@@ -1,7 +1,9 @@
 import Foundation
 
 /// Per-device sync runtime used by `agentkeyd`: identity, replica, pairing offers, known peers,
-/// and the bridge between the local vault file and the sync replica. No external services:
+/// and the bridge between the local vault and the sync replica. The runtime vault is a
+/// SQLite record store (`Vault.recordStore`); a legacy JSON envelope still reconciles
+/// the same way. No external services:
 /// devices talk directly (LAN / Bonjour / Tailscale / WireGuard), usually via an always-on home node.
 public final class SyncNode: @unchecked Sendable {
     public static let defaultPort: UInt16 = 7373
@@ -227,9 +229,13 @@ public final class SyncNode: @unchecked Sendable {
 
     // MARK: vault bridge
 
-    /// Two-way reconcile between the local vault file and the replica, using a keyed snapshot of the
+    /// Two-way reconcile between the local vault and the peer replica, using a keyed snapshot of the
     /// last reconciled state: vault-side changes go to the replica (and out to peers); replica-side
     /// changes (from peers) are written into the vault. Snapshot stores only HMACs, never plaintext.
+    ///
+    /// When `vault.recordStore` is set (the runtime default), the vault write is already a SQLite
+    /// row: ciphertext in `ct`, a tombstone on delete, and `pending` / `seq` advanced. This method
+    /// still copies the item snapshot into the peer replica used for P2P. Full device sync is unchanged.
     @discardableResult
     public func reconcile(vault: Vault) throws -> (toReplica: Int, toVault: Int) {
         try lock.withLock {

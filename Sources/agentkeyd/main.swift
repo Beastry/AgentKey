@@ -39,7 +39,7 @@ daemon.extraHosts = argValue("--host").map { $0.split(separator: ",").map(String
 if args.contains("--sync-node") {
     guard let node = daemon.sync else { FileHandle.standardError.write(Data("agentkeyd: cannot load sync state\n".utf8)); exit(1) }
     if node.replica == nil {
-        guard let vid = try? Vault.vaultID(at: AKPaths.vault) else {
+        guard let vid = try? Vault.vaultID(in: AKPaths.home) else {
             FileHandle.standardError.write(Data("agentkeyd: --sync-node needs a vault; run `agentkey init` first\n".utf8)); exit(1)
         }
         do { _ = try node.initHome(vaultID: vid) } catch { FileHandle.standardError.write(Data("agentkeyd: \(error)\n".utf8)); exit(1) }
