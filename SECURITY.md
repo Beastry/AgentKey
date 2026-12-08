@@ -1,13 +1,13 @@
 # Security Policy
 
-AgentKey is a personal project at **v0.1**. It has **not** been independently audited.
+AgentKey is a personal project at **v0.3 (Phase 1.6)**. It has **not** been independently audited.
 
 ## Reporting
 
 Please report vulnerabilities privately via GitHub Security Advisories
-(<https://github.com/neardws/AgentKey/security/advisories/new>), not public issues.
+(<https://github.com/Beastry/AgentKey/security/advisories/new>), not public issues.
 
-## Threat model (v0.1)
+## Threat model (v0.3, Phase 1.6)
 
 The runtime vault is SQLite (`records.sqlite`, mode 0600). New vaults derive the master password with **Argon2id** (64 MiB, t=3, p=4). PBKDF2-HMAC-SHA256 remains only to open an older header, which migrates to Argon2id on the next successful unlock (the Argon2id wrap is written into SQLite; a legacy `vault.akv` envelope's bytes stay put).
 
