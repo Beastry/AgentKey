@@ -48,7 +48,7 @@ App、扩展、守护进程通过 App Group 共享同一个加密记录库；扩
 ## A3. 密钥体系（沿用 Part B §4，已实现部分）
 
 - AUK = KDF(主密码) ⊕ HKDF-SHA256(Secret Key, salt=accountID, info="agentkey/2skd/v1")。口令 KDF 现为 **Argon2id**（RFC 9106 §4 内存受限档：m=64 MiB，t=3，p=4，16 字节 salt，32 字节输出；参数写在库头 `kdf` 里）。早期草案的 128 MiB 改为 64 MiB，让低配 Mac 的解锁仍远低于约 1 秒。`pbkdf2-sha256` 只用于打开旧库：同一口令解开后立刻用新 salt 重包裹 VK 并写回 Argon2id。扩展内仍不跑 Argon2，快速解锁仍是 Secure Enclave（尚未实现）。
-- AUK 解封保险库密钥 VK；VK 派生子密钥：`audit`（审计 HMAC）、`health`（健康分析的密码分组 HMAC）、`record`（同步记录，带 keyVersion 以支持轮换）。
+- AUK 解封保险库密钥 VK；VK 派生子密钥：`audit`（审计 HMAC）、`health`（健康分析的密码分组 HMAC）、`search`（搜索索引 HMAC，HKDF info=`agentkey/search/v1`，不落盘、不导出）、`record`（同步记录，带 keyVersion 以支持轮换）。
 - Secret Key：128 位，`A1-` + Crockford Base32 + 校验位，仅存本机钥匙串（ThisDeviceOnly，不进 iCloud 钥匙串）。新设备加入同步组时不需要 Secret Key：配对握手把同步密钥加密交给它（见 A5.3）；Secret Key 仍保护每台设备本地的保险库文件（离线备份用单独的备份口令，见 A5.7）。
 
 ## A4. 本地存储：加密记录库（替代 v0.1 的单文件 JSON 信封）
@@ -73,7 +73,7 @@ CREATE TABLE bases(                  -- 3-way 合并基线：每个对端各自�
   lamport INTEGER NOT NULL, device TEXT NOT NULL, deleted INTEGER NOT NULL,
   key_version INTEGER NOT NULL,      -- 草案没有此列；AAD 绑定密钥版本，缺了打不开基线密文
   ct BLOB);
-CREATE TABLE search_index(           -- 加密的搜索索引（标题/域名 token 的 HMAC），供 AutoFill 快速匹配
+CREATE TABLE search_index(           -- 标题/域名 token 的 HMAC-SHA256（HKDF info=agentkey/search/v1），无明文；供 AutoFill 快速匹配
   token_mac BLOB, id TEXT);
 ```
 
@@ -81,7 +81,7 @@ CREATE TABLE search_index(           -- 加密的搜索索引（标题/域名 to
 - 写入流程：`lamport += 1` → 生成新 `revision` → 加密 → `pending=1` → 通知同步引擎。
 - 删除 = 写墓碑（`deleted=1, ct=NULL`），墓碑保留 ≥ 90 天后再真正清除（保证离线设备能收到删除）；条目层面另有"废纸篓"（`trashedAt`，可恢复，默认 30 天后由健康分析建议清除）。
 - 历史：条目内部保存最近 20 次被替换的秘密值（加密在条目内），用于合并冲突、清理计划与轮换的撤销。
-- 代码现状：运行时默认已是 SQLite。`agentkey init` 创建 `records.sqlite`，不写 `vault.akv`。`Vault.createRecordStore` / `openStorage` / `unlockRecordStore` 让条目增删改查走 `SQLiteSyncReplica`（密文列 `ct`，删除写墓碑 `deleted=1, ct=NULL`，本地写入带 `pending` 和 `seq`）。CLI / MCP 的 `list`、`add`、`exec` 对外不变；daemon 解锁后的读写也走这份库。若数据目录已有 `vault.akv` 且还没有 SQLite，解锁成功后调用 `importUnlockedJSONVault`（内存解密、不写源文件；失败删除半成品）。源文件字节若发生变化会被快照还原。导入后的默认库是 SQLite；两边都存在时只打开 SQLite，不再读信封。复制进 SQLite 的头若仍是 PBKDF2，只在 SQLite `meta` 里重包裹为 Argon2id，不回写信封。`SQLiteSyncReplica`（系统 `sqlite3` C API，无 ORM）已落地 `meta` / `records` / `bases` / `search_index`，并与内存 `SyncReplica` 跑同一套同步 / 合并测试。按 peer 的三方基线与 `seq` 增量拉取另有测试。`bases.key_version` 是相对上表草案多出的一列。`search_index` 本阶段只建表不写入（AutoFill 属 Phase 3）。保险库与 P2P 副本的对账仍是 HMAC 快照；本地写入先落在 SQLite 记录库上（`pending` / `seq` 可见），再抄进 peer replica。App Group 容器与 `NSFileProtectionComplete` 仍为 `TODO(mac)`。Linux 与 macOS 都用上述普通目录。
+- 代码现状：运行时默认已是 SQLite。`agentkey init` 创建 `records.sqlite`，不写 `vault.akv`。`Vault.createRecordStore` / `openStorage` / `unlockRecordStore` 让条目增删改查走 `SQLiteSyncReplica`（密文列 `ct`，删除写墓碑 `deleted=1, ct=NULL`，本地写入带 `pending` 和 `seq`）。CLI / MCP 的 `list`、`add`、`exec` 对外不变；daemon 解锁后的读写也走这份库。若数据目录已有 `vault.akv` 且还没有 SQLite，解锁成功后调用 `importUnlockedJSONVault`（内存解密、不写源文件；失败删除半成品）。源文件字节若发生变化会被快照还原。导入后的默认库是 SQLite；两边都存在时只打开 SQLite，不再读信封。复制进 SQLite 的头若仍是 PBKDF2，只在 SQLite `meta` 里重包裹为 Argon2id，不回写信封。`SQLiteSyncReplica`（系统 `sqlite3` C API，无 ORM）已落地 `meta` / `records` / `bases` / `search_index`，并与内存 `SyncReplica` 跑同一套同步 / 合并测试。按 peer 的三方基线与 `seq` 增量拉取另有测试。`bases.key_version` 是相对上表草案多出的一列。`search_index` 已在写入路径维护：条目成功写入或更新且密文可解密时，从 `VaultItem.title`（条目名；没有单独的 `name` 字段）和 `urls` 规范化并切 token（Unicode 小写、主机去掉前缀 `www.`、丢掉 scheme/用户信息/端口/路径/查询，再按非字母数字切分），用 `KeyHierarchy.subkey(VK, purpose: "search")` 做 HMAC-SHA256（info=`agentkey/search/v1`）。该子密钥不写入数据库、不导出；表里只有 `token_mac` 和 `id`。同一 `id` 先删旧行再插入。墓碑（`deleted=1`）删除该 id 的全部索引行。`importUnlockedJSONVault` 逐条写入，导入后索引与条目一致。`SQLiteSyncReplica.candidateIDs(matching:)` 用明文 token 返回候选 id（一个 token 直接查；域名或短语须命中全部分片，因此 `example.com` 不会命中所有带 `com` 的条目）。完整 AutoFill（Credential Provider、菜单栏搜索）仍属 Phase 3。保险库与 P2P 副本的对账仍是 HMAC 快照；本地写入先落在 SQLite 记录库上（`pending` / `seq` 可见），再抄进 peer replica。App Group 容器与 `NSFileProtectionComplete` 仍为 `TODO(mac)`。Linux 与 macOS 都用上述普通目录。
 
 ## A5. 同步：家庭节点 + 点对点（不用任何外部服务）
 

@@ -18,7 +18,8 @@ public enum KeyHierarchy {
         return SymmetricKey(data: auk)
     }
 
-    /// Per-purpose subkey (e.g. audit chain HMAC key) derived from the VK.
+    /// Per-purpose subkey derived from the VK. Info is `agentkey/<purpose>/v1`
+    /// (`audit`, `health`, `search`). The search MAC key uses purpose `search`.
     public static func subkey(_ vk: SymmetricKey, purpose: String) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(inputKeyMaterial: vk, info: Data("agentkey/\(purpose)/v1".utf8), outputByteCount: 32)
     }

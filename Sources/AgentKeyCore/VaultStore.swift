@@ -300,6 +300,13 @@ public final class Vault: @unchecked Sendable {
     /// Keyed hashing for hygiene analysis (never exported).
     public var healthKey: SymmetricKey { KeyHierarchy.subkey(vk, purpose: "health") }
 
+    /// Candidate ids for a plaintext search token. See ``SQLiteSyncReplica/candidateIDs(matching:)``.
+    /// A legacy JSON envelope has no `search_index` and returns an empty list.
+    public func candidateIDs(matching token: String) throws -> [UUID] {
+        guard let recordStore else { return [] }
+        return try recordStore.candidateIDs(matching: token)
+    }
+
     public func delete(id: UUID) throws {
         if let recordStore {
             try recordStore.deleteThrowing(id)
