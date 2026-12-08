@@ -69,12 +69,17 @@ final class SQLiteSyncReplicaTests: XCTestCase {
         wrongKey.close()
     }
 
-    func testSchemaCreatesEmptySearchIndexAndMode0600() throws {
-        let (replica, url, _) = try makeReplica(device: "mac")
+    func testSchemaCreatesSearchIndexOnWriteAndMode0600() throws {
+        let (replica, url, key) = try makeReplica(device: "mac")
         XCTAssertEqual(try replica.schemaTableNames(), ["bases", "meta", "records", "search_index"])
         XCTAssertEqual(try replica.searchIndexRowCount(), 0)
-        replica.write(.secureNote(title: "n", text: "note-secret-ZZ9-unique"))
-        XCTAssertEqual(try replica.searchIndexRowCount(), 0, "search_index stays empty until AutoFill")
+        let note = VaultItem.secureNote(title: "n", text: "note-secret-ZZ9-unique")
+        replica.write(note)
+        XCTAssertEqual(try replica.searchIndexRowCount(), 1)
+        XCTAssertEqual(try replica.candidateIDs(matching: "N"), [note.id])
+        let mac = SearchIndex.tokenMAC("n", vaultKey: key)
+        XCTAssertEqual(try replica.searchIndexEntries(), [.init(tokenMAC: mac, id: note.id)])
+        XCTAssertNotEqual(mac, Data("n".utf8))
         replica.close()
         let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
         XCTAssertEqual(mode?.intValue, 0o600)
@@ -193,7 +198,13 @@ final class SQLiteSyncReplicaTests: XCTestCase {
         XCTAssertEqual(try imported.metaBlob("vault_id").flatMap { String(decoding: $0, as: UTF8.self) },
                        vault.file.vaultID.uuidString.lowercased())
         XCTAssertEqual(try imported.metaBlob("wrapped_vk"), vault.file.wrappedVaultKey)
-        XCTAssertEqual(try imported.searchIndexRowCount(), 0)
+        let login = try XCTUnwrap(imported.liveItems.first { $0.title == "ImportTitleZZ9Unique" })
+        let api = try XCTUnwrap(imported.liveItems.first { $0.title == "OpenAI" })
+        XCTAssertEqual(try imported.searchIndexRowCount(), 4)
+        XCTAssertEqual(try imported.candidateIDs(matching: "ImportTitleZZ9Unique"), [login.id])
+        XCTAssertEqual(try imported.candidateIDs(matching: "https://www.example.test/login"), [login.id])
+        XCTAssertEqual(try imported.candidateIDs(matching: "OpenAI"), [api.id])
+        XCTAssertNotEqual(try imported.candidateIDs(matching: "example.test"), [api.id])
         imported.close()
         try assertFileHasNoSecret(destination, secret)
         try assertFileHasNoSecret(destination, "ImportTitleZZ9Unique")
@@ -260,6 +271,38 @@ final class SQLiteSyncReplicaTests: XCTestCase {
             }
         }
         XCTAssertEqual(try client.pending(for: peer).count, 0)
+    }
+
+    func testSearchIndexFollowsSyncUpdateAndTombstone() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256)
+        let hub = try SQLiteSyncReplica(device: DeviceID("hub"), key: key, at: dir.appendingPathComponent("hub.sqlite"))
+        let phone = try SQLiteSyncReplica(device: DeviceID("phone"), key: key, at: dir.appendingPathComponent("phone.sqlite"))
+        defer { hub.close(); phone.close() }
+
+        var item = VaultItem.login(title: "Alpha Mail", username: "a", password: "sync-secret-ZZ9", url: "https://www.Example.com/login")
+        hub.write(item)
+        try sync(phone, hub)
+        XCTAssertEqual(try phone.candidateIDs(matching: "example.com"), [item.id])
+        XCTAssertEqual(try hub.candidateIDs(matching: "EXAMPLE"), [item.id])
+
+        item.urls = ["https://github.com"]
+        item.title = "Octocat"
+        hub.write(item)
+        try sync(phone, hub)
+        XCTAssertEqual(try phone.candidateIDs(matching: "example"), [])
+        XCTAssertEqual(try phone.candidateIDs(matching: "example.com"), [])
+        XCTAssertEqual(try phone.candidateIDs(matching: "github.com"), [item.id])
+        XCTAssertEqual(try hub.candidateIDs(matching: "alpha"), [])
+        XCTAssertEqual(try hub.candidateIDs(matching: "octocat"), [item.id])
+
+        hub.delete(item.id)
+        try sync(phone, hub)
+        XCTAssertEqual(try phone.persistedRecord(item.id)?.meta.deleted, true)
+        XCTAssertTrue(try phone.searchIndexEntries().filter { $0.id == item.id }.isEmpty)
+        XCTAssertEqual(try phone.candidateIDs(matching: "github"), [])
+        XCTAssertEqual(try hub.searchIndexRowCount(), 0)
     }
 
     private func withFactory(_ body: (SyncReplicaChecks.Factory) throws -> Void) throws {

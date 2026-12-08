@@ -44,7 +44,8 @@ public struct RecordStoreHeader: Sendable {
 /// `receive(_:)` / `didSave` / `base` / `pending` follow `SyncReplica` and store that
 /// single merge base under `serverPeer`. `receive(_:from:)` / `pending(for:)` / `delta`
 /// / `accept` follow `PeerReplica`: per-peer bases and a monotonic `seq` for incremental pull.
-/// `search_index` is created and left empty (AutoFill is Phase 3).
+/// `search_index` is rewritten on every decryptable insert and cleared on tombstones
+/// (HMAC-SHA256, HKDF info `agentkey/search/v1`). AutoFill UI is still Phase 3.
 public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
     /// Merge base used by the `SyncReplica`-compatible API (`base`, `receive(_:)`, `didSave`).
     public static let serverPeer = "agentkey/server"
@@ -477,6 +478,23 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
         try read { try count("SELECT COUNT(*) FROM search_index") }
     }
 
+    struct SearchIndexEntry: Equatable {
+        var tokenMAC: Data
+        var id: UUID
+    }
+
+    /// Raw index rows (MAC + id). Tests use this to prove the table has no plaintext token.
+    func searchIndexEntries() throws -> [SearchIndexEntry] {
+        try read {
+            var rows: [SearchIndexEntry] = []
+            try db.query("SELECT token_mac, id FROM search_index", bind: { _ in }, row: { stmt in
+                guard let mac = stmt.columnBlob(0), let id = UUID(uuidString: stmt.columnText(1)) else { return }
+                rows.append(SearchIndexEntry(tokenMAC: mac, id: id))
+            })
+            return rows
+        }
+    }
+
     func schemaTableNames() throws -> [String] {
         try read {
             var names: [String] = []
@@ -536,6 +554,7 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
       token_mac BLOB,
       id TEXT
     );
+    CREATE INDEX IF NOT EXISTS search_index_token ON search_index(token_mac);
     """
 
     private func prepareDevice(_ device: DeviceID) throws {
@@ -671,6 +690,61 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
         try stmt.bindInt(8, pending ? 1 : 0)
         try stmt.bindUInt(9, seq)
         _ = try stmt.step()
+        try replaceSearchIndex(meta: meta, ciphertext: meta.deleted ? nil : ciphertext)
+    }
+
+    /// Drop this id's tokens, then insert HMACs for the item just stored.
+    /// A tombstone leaves no rows. A ciphertext that does not open throws, and the
+    /// surrounding transaction rolls the record write back with the index change.
+    private func replaceSearchIndex(meta: RecordMeta, ciphertext: Data?) throws {
+        let delete = try db.prepare("DELETE FROM search_index WHERE id = ?")
+        try delete.bindText(1, idText(meta.id))
+        _ = try delete.step()
+        guard !meta.deleted else { return }
+        guard let item = try openItem(ciphertext, id: meta.id, keyVersion: meta.keyVersion, deleted: false) else { return }
+        let idValue = idText(meta.id)
+        for token in SearchIndex.tokens(for: item) {
+            let insert = try db.prepare("INSERT INTO search_index (token_mac, id) VALUES (?, ?)")
+            try insert.bindBlob(1, SearchIndex.tokenMAC(token, vaultKey: key))
+            try insert.bindText(2, idValue)
+            _ = try insert.step()
+        }
+    }
+
+    /// Item ids whose indexed tokens include every token in `token`.
+    ///
+    /// `token` is normalized with ``SearchIndex/queryTokens(_:)`` (lowercase, `www.`
+    /// stripped, URL reduced to its host, then split on punctuation). One token is a
+    /// direct HMAC lookup. A domain or phrase must match all of its pieces, so
+    /// `example.com` is not every item that has the label `com`.
+    /// The search key is derived from the vault key and is not read from the database.
+    public func candidateIDs(matching token: String) throws -> [UUID] {
+        let tokens = SearchIndex.queryTokens(token)
+        if tokens.isEmpty { return [] }
+        return try read {
+            var matched: Set<UUID>?
+            for piece in tokens {
+                let ids = try ids(matchingToken: piece)
+                if var acc = matched {
+                    acc.formIntersection(ids)
+                    matched = acc
+                } else {
+                    matched = ids
+                }
+            }
+            return (matched ?? []).sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+        }
+    }
+
+    private func ids(matchingToken token: String) throws -> Set<UUID> {
+        let mac = SearchIndex.tokenMAC(token, vaultKey: key)
+        var ids = Set<UUID>()
+        try db.query("SELECT id FROM search_index WHERE token_mac = ?", bind: {
+            try $0.bindBlob(1, mac)
+        }, row: {
+            if let id = UUID(uuidString: $0.columnText(0)) { ids.insert(id) }
+        })
+        return ids
     }
 
     private func setPending(_ id: UUID, _ pending: Bool) throws {
