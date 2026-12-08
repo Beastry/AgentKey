@@ -9,8 +9,10 @@ Please report vulnerabilities privately via GitHub Security Advisories
 
 ## Threat model (v0.1)
 
+The runtime vault is SQLite (`records.sqlite`, mode 0600). New vaults derive the master password with **Argon2id** (64 MiB, t=3, p=4). PBKDF2-HMAC-SHA256 remains only to open an older header, which migrates to Argon2id on the next successful unlock (the Argon2id wrap is written into SQLite; a legacy `vault.akv` envelope's bytes stay put).
+
 Protects against:
-- Theft of `vault.akv` (laptop backup, cloud copy): needs master password **and** the device-only Secret Key.
+- Theft of `records.sqlite` (laptop backup, cloud copy), or of a legacy `vault.akv` that has not been imported: needs master password **and** the device-only Secret Key.
 - A prompt-injected or misbehaving agent: every release needs a fresh Touch ID / Apple Watch approval on the Mac,
   showing the agent label, item, mode (and command for `run`) plus a 4-char correlation code. `reveal` is off by default.
 - Silent tampering with the audit log (hash chain + HMAC keyed from the vault key).
@@ -22,7 +24,6 @@ Does **not** protect against (known limitations):
 - A lying agent label: the `agent` name is self-reported. Trust the correlation code and the command, not the name.
 - A child process launched with `run` that deliberately exfiltrates or transforms the secret; output redaction is best-effort.
 - Master password sent from `agentkey unlock` to `agentkeyd` over the same-uid 0600 socket (Secure Enclave unlock is Phase 2).
-- PBKDF2 is weaker than Argon2id against GPU attackers (mitigated by the 128-bit Secret Key); Argon2id is planned.
 - Swift cannot guarantee secrets are zeroed from memory.
 
 ## Fail-closed rules
@@ -57,7 +58,7 @@ Does **not** protect against (known limitations):
 - Home node compromise = compromise of the synced vault contents (it holds the sync keys). Treat it like your main Mac:
   FileVault, your account only, updates, and do **not** expose port 7373 to the internet — use Tailscale/WireGuard.
 - A revoked device keeps whatever it already decrypted; rotate secrets it may have seen.
-- Encrypted backup: PBKDF2-SHA256 600k over a ≥ 12-char passphrase, AES-256-GCM with the header as AAD.
+- Encrypted backup: new files use Argon2id (64 MiB, t=3, p=4) over a ≥ 12-char passphrase, AES-256-GCM with the header as AAD. A backup written with PBKDF2-HMAC-SHA256 still restores; the header selects the algorithm, and the file is not rewritten in place.
 - Bonjour advertisement (`_agentkey._tcp`) carries only a short key fingerprint and the protocol version; discovery is
   untrusted addressing — the full fingerprint is pinned in the handshake. Disable with `--no-bonjour`.
 - Not yet validated on Apple hardware: Bonjour runtime behaviour, Keychain + Secure Enclave wrapping of
