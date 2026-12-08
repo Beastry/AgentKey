@@ -4,6 +4,9 @@ import Foundation
 /// passphrase, on any device, with no network. Format (JSON envelope):
 ///   { format: "agentkey-backup", version: 1, createdAt, kdf: {...}, nonceAAD, ciphertext }
 /// ciphertext = AES-256-GCM(KDF(passphrase), JSON payload, AAD = header fields)
+/// New backups record Argon2id parameters in `kdf`. Files written with
+/// PBKDF2-HMAC-SHA256 still restore; the header selects the algorithm.
+/// Backups are not rewritten in place.
 public struct BackupFile: Codable, Sendable {
     public var format = "agentkey-backup"
     public var version = 1
@@ -18,7 +21,7 @@ public struct BackupFile: Codable, Sendable {
     var aad: Data { Data("agentkey-backup|\(version)|\(createdBy)|\(itemCount)|\(createdAt.timeIntervalSince1970)|\(kdf.salt.base64EncodedString())|\(kdf.iterations)".utf8) }
 
     public static func create(items: [VaultItem], trust: TrustState? = nil, passphrase: String, createdBy: String,
-                              kdf: KDFParams = .pbkdf2Default()) throws -> Data {
+                              kdf: KDFParams = .argon2idDefault()) throws -> Data {
         guard passphrase.count >= 12 else { throw BackupError.weakPassphrase }
         var f = BackupFile(createdAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)), createdBy: createdBy,
                            itemCount: items.count, kdf: kdf, ciphertext: Data())

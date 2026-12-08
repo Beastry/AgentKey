@@ -55,7 +55,7 @@ public final class Vault: @unchecked Sendable {
 
     /// Create a brand-new vault. Returns the vault and the freshly generated Secret Key
     /// (caller must store it in the Keychain and show it to the user once).
-    public static func create(at url: URL, password: String, kdf: KDFParams = .pbkdf2Default(),
+    public static func create(at url: URL, password: String, kdf: KDFParams = .argon2idDefault(),
                               secretKey: SecretKey = .generate()) throws -> (Vault, SecretKey) {
         if FileManager.default.fileExists(atPath: url.path) { throw VaultError.exists(url.path) }
         let accountID = UUID(), vaultID = UUID()
@@ -72,7 +72,13 @@ public final class Vault: @unchecked Sendable {
         let f = try readFile(url)
         let auk = try KeyHierarchy.accountUnlockKey(password: password, secretKey: secretKey, accountID: f.accountID, params: f.kdf)
         guard let raw = try? KeyHierarchy.open(f.wrappedVaultKey, key: auk, aad: vkAAD(f.vaultID)) else { throw VaultError.badPassword }
-        return Vault(url: url, file: f, vk: SymmetricKey(data: raw))
+        let vault = Vault(url: url, file: f, vk: SymmetricKey(data: raw))
+        // One-shot migration: same password, new Argon2id salt, vault key unchanged.
+        // A wrong password never reaches this write. A failed save leaves the old file.
+        if f.kdf.needsArgon2idMigration {
+            try vault.migrateLegacyPasswordKDF(password: password, secretKey: secretKey)
+        }
+        return vault
     }
 
     static func readFile(_ url: URL) throws -> VaultFile {
@@ -164,6 +170,27 @@ public final class Vault: @unchecked Sendable {
     }
 
     public var auditKey: SymmetricKey { KeyHierarchy.subkey(vk, purpose: "audit") }
+
+    /// Re-wrap VK under Argon2id. Item ciphertext stays sealed with the same VK.
+    private func migrateLegacyPasswordKDF(password: String, secretKey: SecretKey) throws {
+        let newParams = KDFParams.argon2idDefault()
+        let auk = try KeyHierarchy.accountUnlockKey(password: password, secretKey: secretKey,
+                                                    accountID: file.accountID, params: newParams)
+        let wrapped = try KeyHierarchy.seal(vk.data, key: auk, aad: Self.vkAAD(file.vaultID))
+        let previousKDF = file.kdf
+        let previousWrap = file.wrappedVaultKey
+        let previousUpdated = file.updatedAt
+        file.kdf = newParams
+        file.wrappedVaultKey = wrapped
+        do {
+            try save()
+        } catch {
+            file.kdf = previousKDF
+            file.wrappedVaultKey = previousWrap
+            file.updatedAt = previousUpdated
+            throw error
+        }
+    }
 
     public func save() throws {
         file.updatedAt = Date()

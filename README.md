@@ -17,7 +17,9 @@ AutoFill everywhere on Mac, iPhone and iPad · end-to-end encrypted peer-to-peer
 > Status: **v0.3 (Phase 1.6)** — core crypto & vault, Mac daemon/CLI/MCP, importers, vault health + cleanup plans,
 > peer-to-peer sync (Noise XX, pairing, revocation + key rotation, encrypted offline backup). The protocol and TCP
 > transport are tested on Linux; Bonjour / Network.framework transports and Secure-Enclave key storage still need Mac
-> validation. Not audited.
+> validation. New vaults derive the master password with **Argon2id** (64 MiB, t=3, p=4).
+> A vault created with PBKDF2-HMAC-SHA256 migrates to Argon2id on the next successful unlock
+> with the same password. Not audited.
 
 [中文说明](#中文说明) · [Design doc (zh)](docs/DESIGN.zh.md) · [Security](SECURITY.md) · [License](#license)
 
@@ -56,7 +58,7 @@ AutoFill everywhere on Mac, iPhone and iPad · end-to-end encrypted peer-to-peer
 
 | Target | What |
 |---|---|
-| `AgentKeyCore` (macOS 14+/iOS 17+, also Linux) | **Importers** (1PUX, 1Password/Apple/Chrome/Firefox/Bitwarden/generic CSV, Bitwarden JSON, otpauth), **Hygiene** (`VaultHealth`, `CleanupPlan`), **Sync** (Lamport `Stamp`, `RecordMeta`, tombstones, `MergeEngine` 3-way merge), **P2P** (Noise XX channel, device identity, QR pairing, `PeerReplica` delta sync, revocation + key rotation, `SyncNode`, memory/TCP transports, Bonjour/NW transports for Apple, encrypted `BackupFile`; legacy CloudKit adapter off by default), CryptoKit AES-GCM + HKDF, 2SKD key hierarchy, `PasswordKDF` (PBKDF2-SHA256 600k today, Argon2id TODO), Secret Key, vault model (login / secure note / API token / TOTP), encrypted store, RFC 6238 TOTP, password generator, policy, prompt sanitizer, redactor, audit log |
+| `AgentKeyCore` (macOS 14+/iOS 17+, also Linux) | **Importers** (1PUX, 1Password/Apple/Chrome/Firefox/Bitwarden/generic CSV, Bitwarden JSON, otpauth), **Hygiene** (`VaultHealth`, `CleanupPlan`), **Sync** (Lamport `Stamp`, `RecordMeta`, tombstones, `MergeEngine` 3-way merge), **P2P** (Noise XX channel, device identity, QR pairing, `PeerReplica` delta sync, revocation + key rotation, `SyncNode`, memory/TCP transports, Bonjour/NW transports for Apple, encrypted `BackupFile`; legacy CloudKit adapter off by default), CryptoKit AES-GCM + HKDF, 2SKD key hierarchy, `PasswordKDF` (Argon2id 64 MiB / t=3 / p=4 for new vaults; PBKDF2-SHA256 kept only to migrate older vaults), Secret Key, vault model (login / secure note / API token / TOTP), encrypted store, RFC 6238 TOTP, password generator, policy, prompt sanitizer, redactor, audit log |
 | `AgentKeyIPC` | Unix-socket framing, peer credentials, daemon client |
 | `agentkeyd` | per-user daemon; Touch ID / Apple Watch approval (`ApprovalGate.swift`) |
 | `agentkey` | CLI (`ak` alias via installer) |
@@ -198,7 +200,7 @@ Set the client's tool timeout ≥ 90 s — approvals wait up to 60 s.
 | 1.5 | Importers, vault health + cleanup plans, sync model (Lamport, tombstones, 3-way merge) | ✅ v0.2 |
 | 1.6 | No external services: home-node + P2P sync (Noise XX, QR pairing, revocation + key rotation), encrypted backup, `device`/`sync`/`backup` CLI; CloudKit demoted to an off-by-default legacy module | ✅ v0.3 (Bonjour discovery: Mac runtime validation pending) |
 | 1.7 | NAT traversal: STUN, candidate racing, BEP 44 DHT rendezvous, manual signalling, UDP hole punching + reliable UDP stream, `net probe` | ✅ (live STUN/DHT: Mac validation pending) |
-| 2 | Encrypted SQLite record store, Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Argon2id, Secure Enclave unlock, signed app + App Group | ⏳ |
+| 2 | Encrypted SQLite record store, Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 vaults migrate on unlock) | ⏳ |
 | 3 | iPhone / iPad / Mac apps, AutoFill extension (passwords + TOTP), menu-bar quick search, import wizard | ⏳ |
 | 4 | Passkeys provider, Safari web extension, Chrome extension | ⏳ |
 | 5 | Rotation assistant, `http`/`inject`/`fill` modes, grants & revoke, remote approval on iPhone, encrypted audit | ⏳ |
@@ -215,7 +217,7 @@ Agent 可以"使用"你的密码和 API Key，但每一次释放都必须由你�
 
 ### 安全模型（摘要）
 
-- **双因素密钥派生（2SKD）**：AUK = PBKDF2(主密码) ⊕ HKDF(Secret Key)。只拿到加密的 vault 文件，没有本机 Secret Key 无法离线爆破。
+- **双因素密钥派生（2SKD）**：AUK = Argon2id(主密码) ⊕ HKDF(Secret Key)。只拿到加密的 vault 文件，没有本机 Secret Key 无法离线爆破。旧的 PBKDF2 库在用原口令成功解锁时改写成 Argon2id。
 - **逐条加密**：每个条目 AES-256-GCM，AAD 绑定保险库 ID / 条目 ID / 版本号，防止密文互换。
 - **每次释放都要人确认**：每个请求新建 `LAContext`，复用时长 0，不允许退回登录密码；两种认证都不可用、超时（60 s）或非 GUI 会话时 **一律拒绝**。
 - **防伪造提示**：系统弹框里的 Agent 名、条目名经过净化（去掉控制字符 / 双向文字覆盖 / 零宽字符，并截断），并显示 4 位关联码，与终端里的码对照。
@@ -248,7 +250,7 @@ agentkey init && agentkey unlock && agentkey status
 
 Phase 1 ✅ Mac 核心 + Agent 通道 · Phase 1.5 ✅ 迁移导入、保险库体检与清理计划、同步模型（三方合并）·
 Phase 1.6 ✅ 零外部服务：家庭节点 + 点对点同步、二维码配对、撤销 + 密钥轮换、加密离线备份（Bonjour 待 Mac 验证）·
-Phase 2：加密 SQLite 记录库、Bonjour 自动发现 + Multipeer、iOS 后台同步、Argon2id、Secure Enclave 快速解锁 ·
+Phase 2：加密 SQLite 记录库、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 库解锁时迁移）·
 Phase 3：iPhone / iPad / Mac App、自动填充扩展、菜单栏快速搜索 · Phase 4：通行密钥、Safari / Chrome 扩展 ·
 Phase 5：轮换助手、`http` 模式、iPhone 远程审批。
 
@@ -278,6 +280,6 @@ Anyone who received a copy of this project under that MIT license keeps the MIT 
 This statement covers first-party material only.
 
 - `swift-crypto` and `swift-asn1` (Apple) are Swift Package Manager dependencies pinned in `Package.resolved`. They are not copied into this tree. Both remain under the Apache License 2.0.
-- No third-party source, notice, or separately licensed asset is bundled here. `docs/DESIGN.zh.md` and a source comment mention a possible future vendored Argon2 (`phc-winner-argon2`, described there as CC0 and/or Apache-2.0). That code is not in the repository. If it is added later, it keeps its own terms.
+- `phc-winner-argon2` (tag `20190702`, commit `62358ba2123abd17fccf2a108a301d4b52c01a7c`) is vendored under `Sources/CArgon2`. It stays under CC0-1.0 or Apache-2.0, at the user's option. See `Sources/CArgon2/LICENSE` and `Sources/CArgon2/UPSTREAM.md`. It is compiled locally and does not add a network SDK.
 
-中文：本仓库的第一方源码、测试、夹具、脚本和文档以 **GPL-3.0-only**（GNU 通用公共许可证第 3 版，仅此版本）发布，全文是未经修改的 [LICENSE](LICENSE)。[LICENSES/MIT-legacy.txt](LICENSES/MIT-legacy.txt) 按字节保留迁移前的 MIT 版权行和许可声明：版权行是 `Copyright (c) 2026 Near`，本 README 原先的署名是 `MIT © Neil Xu`。两处姓名保持原样，不合并，也不另立所有人。已经按 MIT 获得旧副本的人，仍保有该 MIT 许可赋予的权利；本次变更不收回那些权利，也不改写历史。`swift-crypto` 与 `swift-asn1` 仍为 Apache-2.0，不在本次许可范围内。
+中文：本仓库的第一方源码、测试、夹具、脚本和文档以 **GPL-3.0-only**（GNU 通用公共许可证第 3 版，仅此版本）发布，全文是未经修改的 [LICENSE](LICENSE)。[LICENSES/MIT-legacy.txt](LICENSES/MIT-legacy.txt) 按字节保留迁移前的 MIT 版权行和许可声明：版权行是 `Copyright (c) 2026 Near`，本 README 原先的署名是 `MIT © Neil Xu`。两处姓名保持原样，不合并，也不另立所有人。已经按 MIT 获得旧副本的人，仍保有该 MIT 许可赋予的权利；本次变更不收回那些权利，也不改写历史。`swift-crypto` 与 `swift-asn1` 仍为 Apache-2.0。`Sources/CArgon2` 中的 phc-winner-argon2 仍为 CC0-1.0 或 Apache-2.0。这些第三方代码不在本次 GPL 许可范围内。

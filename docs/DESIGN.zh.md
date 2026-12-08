@@ -47,7 +47,7 @@ App、扩展、守护进程通过 App Group 共享同一个加密记录库；扩
 
 ## A3. 密钥体系（沿用 Part B §4，已实现部分）
 
-- AUK = KDF(主密码) ⊕ HKDF-SHA256(Secret Key, salt=accountID, info="agentkey/2skd/v1")。KDF 现为 PBKDF2-HMAC-SHA256 600k（`PasswordKDF` 抽象），Phase 2 换 Argon2id（m=128 MiB, t=3, p=4；扩展内不跑 Argon2，走 Secure Enclave 快速解锁）。
+- AUK = KDF(主密码) ⊕ HKDF-SHA256(Secret Key, salt=accountID, info="agentkey/2skd/v1")。口令 KDF 现为 **Argon2id**（RFC 9106 §4 内存受限档：m=64 MiB，t=3，p=4，16 字节 salt，32 字节输出；参数写在库头 `kdf` 里）。早期草案的 128 MiB 改为 64 MiB，让低配 Mac 的解锁仍远低于约 1 秒。`pbkdf2-sha256` 只用于打开旧库：同一口令解开后立刻用新 salt 重包裹 VK 并写回 Argon2id。扩展内仍不跑 Argon2，快速解锁仍是 Secure Enclave（尚未实现）。
 - AUK 解封保险库密钥 VK；VK 派生子密钥：`audit`（审计 HMAC）、`health`（健康分析的密码分组 HMAC）、`record`（同步记录，带 keyVersion 以支持轮换）。
 - Secret Key：128 位，`A1-` + Crockford Base32 + 校验位，仅存本机钥匙串（ThisDeviceOnly，不进 iCloud 钥匙串）。新设备加入同步组时不需要 Secret Key：配对握手把同步密钥加密交给它（见 A5.3）；Secret Key 仍保护每台设备本地的保险库文件（离线备份用单独的备份口令，见 A5.7）。
 
@@ -245,7 +245,7 @@ CREATE TABLE search_index(           -- 加密的搜索索引（标题/域名 to
 | **Phase 1.5 — 迁移 + Agent 维护 + 同步模型** | 导入器（1Password/Apple/Chrome/Firefox/Bitwarden/CSV）、健康分析、清理计划、Lamport + 墓碑 + 三方合并 | ✅ |
 | **Phase 1.7 — 跨网络 NAT 穿透** | STUN、候选竞速、DHT BEP44 会合、手工信令、UDP 打洞 + 可靠 UDP 流、`net probe`、`sync now --via` | ✅ Linux 测试通过；公网 DHT/STUN 需在 Mac 上实测（构建机无 UDP 出口） |
 | **Phase 1.6 — 零外部服务同步** | Noise XX 信道、设备身份、二维码配对、家庭节点 `agentkeyd --sync-node`、P2P 增量同步、撤销 + 密钥轮换、加密离线备份、`device`/`sync`/`backup` 命令；CloudKit 降为默认关闭的遗留模块 | ✅ Linux 测试通过；Bonjour/NW 传输、SE 包裹身份密钥待 Mac 验证 |
-| **Phase 2 — 存储 + 同步落地** | SQLite 加密记录库、Bonjour 自动发现 + Multipeer、iOS 后台同步、二维码扫描 UI、Argon2id、Secure Enclave 快速解锁、签名 App + App Group + 钥匙串 ACL | ⏳ |
+| **Phase 2 — 存储 + 同步落地** | SQLite 加密记录库、Bonjour 自动发现 + Multipeer、iOS 后台同步、二维码扫描 UI、Secure Enclave 快速解锁、签名 App + App Group + 钥匙串 ACL。Argon2id 口令 KDF 已落地（m=64 MiB，t=3，p=4；旧 PBKDF2 库解锁时迁移） | ⏳ |
 | **Phase 3 — 全端人用体验** | iPhone / iPad / Mac App、AutoFill 扩展（密码 + TOTP）、菜单栏快速搜索、导入向导 | ⏳ |
 | **Phase 4 — Passkeys + 浏览器** | Passkeys 提供者、Safari Web 扩展、Chrome 扩展（native messaging） | ⏳ |
 | **Phase 5 — 高级 Agent 能力** | 轮换助手、`http` / `inject` / `fill` 模式、授权（grants）与撤销、iPhone 远程审批、HPKE 加密审计 | ⏳ |
@@ -481,7 +481,7 @@ SE 私钥 "agent-release"，ACL = [.privateKeyUsage, .biometryCurrentSet, .or, .
 | 用途 | 算法 | 实现 |
 |---|---|---|
 | 口令派生 | Argon2id v1.3，输出 32 B | vendored 参考 C 实现（phc-winner-argon2，CC0/Apache-2.0）作为 SwiftPM C target；或 libsodium `crypto_pwhash`（ALG_ARGON2ID13）。CryptoKit 不提供 Argon2 |
-| 默认 Argon2id 参数 | m = 128 MiB，t = 3，p = 4 | 在 Mac mini（Apple silicon）目标 ~0.5–1 s；在 iPhone 主 App 内可接受。参数存于账户记录，可升级 |
+| 默认 Argon2id 参数 | m = 64 MiB，t = 3，p = 4 | RFC 9106 §4 内存受限档（早期草案为 128 MiB）。取 64 MiB 是为了低配 Mac 解锁仍低于约 1 秒。参数存于账户记录，可升级 |
 | Secret Key 混合 | HKDF-SHA256 | CryptoKit `HKDF<SHA256>` |
 | 对称加密 | AES-256-GCM（96 位随机 nonce） | CryptoKit `AES.GCM` |
 | 设备包裹 | P-256 ECDH + HKDF + AES-GCM | CryptoKit `SecureEnclave.P256.KeyAgreement` |
