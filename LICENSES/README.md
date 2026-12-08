@@ -34,5 +34,5 @@ Anyone who received a copy of this project under that MIT license keeps the righ
 ## Outside this grant
 
 - `swift-crypto` and `swift-asn1` (Apple) are Swift Package Manager dependencies recorded in `Package.swift` and `Package.resolved`. They are not vendored in this tree. Both stay under the Apache License 2.0.
-- No third-party source file, notice, or asset license is bundled in this tree. Design notes mention a possible future Argon2 implementation (`phc-winner-argon2`, described there as CC0 and/or Apache-2.0). That code is not present. If it is added, it keeps its own terms.
+- `phc-winner-argon2` tag `20190702` (commit `62358ba2123abd17fccf2a108a301d4b52c01a7c`) is vendored under `Sources/CArgon2`. Its terms are CC0-1.0 or Apache-2.0, at the user's option. The upstream license text is `Sources/CArgon2/LICENSE`. AgentKey's `src/fill_segment.c` only selects the upstream SSE2 or portable fill. Those upstream terms are unchanged.
 - Files that arrive later with their own license or asset terms stay under those terms.

@@ -68,6 +68,53 @@ final class VaultTests: XCTestCase {
         XCTAssertEqual(try v.items()[0].fields[0].value, "two-two-two")
     }
 
+    func testNewVaultUsesArgon2idAndWrongPasswordFails() throws {
+        let url = dir.appendingPathComponent("vault.akv")
+        let (v, sk) = try Vault.create(at: url, password: "correct horse battery")
+        XCTAssertEqual(v.file.kdf.algorithm, KDFParams.argon2idAlgorithm)
+        XCTAssertGreaterThanOrEqual(v.file.kdf.memoryKiB ?? 0, 64 * 1024)
+        XCTAssertGreaterThanOrEqual(v.file.kdf.iterations, 3)
+        XCTAssertEqual(v.file.kdf.parallelism, 4)
+        try v.upsert(.secureNote(title: "Wifi", text: "hunter2hunter2"))
+        let before = try Data(contentsOf: url)
+        XCTAssertThrowsError(try Vault.unlock(at: url, password: "wrong horse battery", secretKey: sk)) { error in
+            guard case VaultError.badPassword = error else {
+                return XCTFail("expected badPassword, got \(error)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: url), before, "a wrong password must not rewrite the vault")
+        let opened = try Vault.unlock(at: url, password: "correct horse battery", secretKey: sk)
+        XCTAssertEqual(opened.file.kdf, v.file.kdf)
+        XCTAssertEqual(try opened.items().first?.fields.first?.value, "hunter2hunter2")
+    }
+
+    func testLegacyPBKDF2VaultMigratesOnUnlock() throws {
+        let url = dir.appendingPathComponent("legacy.akv")
+        let legacy = KDFParams(algorithm: KDFParams.legacyPBKDF2Algorithm, iterations: 1000,
+                               memoryKiB: nil, parallelism: nil, salt: Data(repeating: 4, count: 16))
+        let (v, sk) = try Vault.create(at: url, password: "correct horse battery", kdf: legacy)
+        try v.upsert(.apiToken(title: "OpenAI", token: "sk-test-123456"))
+        let legacySalt = v.file.kdf.salt
+        let beforeWrong = try Data(contentsOf: url)
+        XCTAssertThrowsError(try Vault.unlock(at: url, password: "not the password", secretKey: sk))
+        XCTAssertEqual(try Data(contentsOf: url), beforeWrong)
+
+        let migrated = try Vault.unlock(at: url, password: "correct horse battery", secretKey: sk)
+        XCTAssertEqual(migrated.file.kdf.algorithm, KDFParams.argon2idAlgorithm)
+        XCTAssertEqual(migrated.file.kdf.memoryKiB, KDFParams.argon2idMemoryKiB)
+        XCTAssertEqual(migrated.file.kdf.iterations, KDFParams.argon2idIterations)
+        XCTAssertEqual(migrated.file.kdf.parallelism, KDFParams.argon2idParallelism)
+        XCTAssertNotEqual(migrated.file.kdf.salt, legacySalt)
+        XCTAssertEqual(try migrated.items().first?.fields.first?.value, "sk-test-123456")
+
+        let onDisk = try Vault.readFile(url)
+        XCTAssertEqual(onDisk.kdf, migrated.file.kdf)
+        let again = try Vault.unlock(at: url, password: "correct horse battery", secretKey: sk)
+        XCTAssertEqual(again.file.kdf, migrated.file.kdf, "a second unlock must not rotate the KDF")
+        XCTAssertEqual(try again.items().first?.fields.first?.value, "sk-test-123456")
+        XCTAssertThrowsError(try Vault.unlock(at: url, password: "still wrong", secretKey: sk))
+    }
+
     func testItemRefParsing() {
         XCTAssertEqual(ItemRef("ak://My%20Bank/password"), ItemRef(item: "My Bank", field: "password"))
         XCTAssertEqual(ItemRef("OpenAI"), ItemRef(item: "OpenAI", field: nil))

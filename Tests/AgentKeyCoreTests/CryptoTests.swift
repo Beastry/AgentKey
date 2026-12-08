@@ -17,8 +17,53 @@ final class CryptoTests: XCTestCase {
     }
 
     func testUnknownKDFRejected() {
-        var p = KDFParams.pbkdf2Default(); p.algorithm = "argon2id"
+        // HKDF-SHA256 mixes the Secret Key into the account unlock key. It is
+        // not a password KDF, and a header that names it must not be guessed.
+        var p = KDFParams.pbkdf2Default(); p.algorithm = "hkdf-sha256"
         XCTAssertThrowsError(try KDFRegistry.kdf(for: p))
+        p.algorithm = "scrypt"
+        XCTAssertThrowsError(try KDFRegistry.kdf(for: p))
+    }
+
+    /// phc-winner-argon2 20190702 `argon2id_hash_raw`, version 0x13.
+    /// Password is 32 bytes of 0x01, salt is 16 bytes of 0x02, no secret, no AD.
+    /// m = 32 KiB, t = 3, p = 4, tag length 32. opt.c and ref.c both produce this.
+    func testArgon2idKnownAnswerIsStable() throws {
+        let password = Data(repeating: 0x01, count: 32)
+        let salt = Data(repeating: 0x02, count: 16)
+        let expected = Data(hex: "03aab965c12001c9d7d0d2de33192c0494b684bb148196d73c1df1acaf6d0c2e")!
+        let first = try Argon2idKDF.raw(password: password, salt: salt, iterations: 3,
+                                        memoryKiB: 32, parallelism: 4, length: 32)
+        let second = try Argon2idKDF.raw(password: password, salt: salt, iterations: 3,
+                                         memoryKiB: 32, parallelism: 4, length: 32)
+        XCTAssertEqual(first, expected)
+        XCTAssertEqual(second, expected)
+
+        let params = KDFParams(algorithm: KDFParams.argon2idAlgorithm, iterations: 3,
+                               memoryKiB: 32, parallelism: 4, salt: Data("somesalt".utf8))
+        let derived = try Argon2idKDF().derive(password: "password", params: params, length: 32)
+        let again = try Argon2idKDF().derive(password: " password ", params: params, length: 32)
+        let wrong = try Argon2idKDF().derive(password: "passworD", params: params, length: 32)
+        XCTAssertEqual(derived, again, "trim + NFKD must not change the key")
+        XCTAssertNotEqual(derived, wrong)
+        XCTAssertEqual(derived.count, 32)
+    }
+
+    func testArgon2idDefaultMeetsFloor() {
+        let params = KDFParams.argon2idDefault(salt: Data(repeating: 7, count: 16))
+        XCTAssertEqual(params.algorithm, "argon2id")
+        XCTAssertGreaterThanOrEqual(params.memoryKiB ?? 0, 64 * 1024)
+        XCTAssertGreaterThanOrEqual(params.iterations, 3)
+        XCTAssertGreaterThanOrEqual(params.parallelism ?? 0, 1)
+        XCTAssertEqual(params.memoryKiB, 65_536)
+        XCTAssertEqual(params.iterations, 3)
+        XCTAssertEqual(params.parallelism, 4)
+    }
+
+    func testArgon2idRejectsIncompleteHeader() {
+        var params = KDFParams.argon2idDefault(salt: Data(repeating: 3, count: 16))
+        params.memoryKiB = nil
+        XCTAssertThrowsError(try Argon2idKDF().derive(password: "password", params: params, length: 32))
     }
 
     func testPasswordNormalization() {
