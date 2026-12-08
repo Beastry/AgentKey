@@ -5,7 +5,7 @@ import XCTest
 final class FakeServer {
     var records: [UUID: SyncRecord] = [:]
     /// Upload; returns conflicts (server copy) when the client's base is stale.
-    func save(_ recs: [SyncRecord], from r: SyncReplica) throws -> [SyncRecord] {
+    func save(_ recs: [SyncRecord], from r: SyncReplicaDriving) throws -> [SyncRecord] {
         var conflicts: [SyncRecord] = []
         for rec in recs {
             if let cur = records[rec.meta.id], r.base[rec.meta.id]?.stamp != cur.meta.stamp {
@@ -16,7 +16,7 @@ final class FakeServer {
         }
         return conflicts
     }
-    func sync(_ r: SyncReplica) throws {
+    func sync(_ r: SyncReplicaDriving) throws {
         // fetch first, then push (and loop once for conflicts), like CKSyncEngine
         for rec in records.values where r.base[rec.meta.id]?.stamp != rec.meta.stamp { try r.receive(rec) }
         for _ in 0..<3 {
@@ -27,34 +27,19 @@ final class FakeServer {
     }
 }
 
-final class SyncTests: XCTestCase {
-    let key = SymmetricKey(size: .bits256)
-    func pair() -> (SyncReplica, SyncReplica, FakeServer) {
-        (SyncReplica(device: DeviceID("mac"), key: key), SyncReplica(device: DeviceID("iphone"), key: key), FakeServer())
-    }
-    func pw(_ i: VaultItem?) -> String? { i?.fields.first { $0.id == "password" }?.value }
+/// Sync/merge scenarios shared by the in-memory replica and the SQLite record store.
+enum SyncReplicaChecks {
+    typealias Factory = (DeviceID, SymmetricKey) throws -> SyncReplicaDriving
 
-    func testLamportClock() {
-        var c = LamportClock(); c.tick(); c.observe(10); XCTAssertEqual(c.tick(), 11)
-        XCTAssertLessThan(Stamp(lamport: 5, device: DeviceID("a")), Stamp(lamport: 5, device: DeviceID("b")))
-        XCTAssertLessThan(Stamp(lamport: 4, device: DeviceID("z")), Stamp(lamport: 5, device: DeviceID("a")))
+    static func pw(_ i: VaultItem?) -> String? { i?.fields.first { $0.id == "password" }?.value }
+
+    static func pair(_ make: Factory, _ key: SymmetricKey) throws -> (SyncReplicaDriving, SyncReplicaDriving, FakeServer) {
+        (try make(DeviceID("mac"), key), try make(DeviceID("iphone"), key), FakeServer())
     }
 
-    func testRecordEncryptionAndTombstone() throws {
-        let item = VaultItem.login(title: "Site", username: "u", password: "p-secret")
-        let meta = RecordMeta(id: item.id, revision: 1, stamp: Stamp(lamport: 1, device: DeviceID("a")))
-        let rec = try SyncRecord.seal(item, meta: meta, key: key)
-        XCTAssertFalse(String(decoding: rec.ciphertext!, as: UTF8.self).contains("p-secret"))
-        XCTAssertEqual(try rec.open(key: key), item)
-        XCTAssertThrowsError(try rec.open(key: SymmetricKey(size: .bits256)))
-        var moved = rec; moved.meta.id = UUID()   // ciphertext bound to record id
-        XCTAssertThrowsError(try moved.open(key: key))
-        var tomb = meta; tomb.deleted = true
-        XCTAssertNil(try SyncRecord.seal(item, meta: tomb, key: key).ciphertext)
-    }
-
-    func testDisjointFieldEditsBothSurvive() throws {
-        let (a, b, s) = pair()
+    static func disjointFieldEdits(_ make: Factory) throws {
+        let key = SymmetricKey(size: .bits256)
+        let (a, b, s) = try pair(make, key)
         var item = VaultItem.login(title: "GitHub", username: "neil", password: "old-pw", url: "https://github.com")
         a.write(item); try s.sync(a); try s.sync(b)
         XCTAssertEqual(b.item(item.id), item)
@@ -70,8 +55,9 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(a.pending.isEmpty && b.pending.isEmpty)
     }
 
-    func testSameFieldConflictHigherStampWinsLoserKeptInHistory() throws {
-        let (a, b, s) = pair()
+    static func sameFieldConflict(_ make: Factory) throws {
+        let key = SymmetricKey(size: .bits256)
+        let (a, b, s) = try pair(make, key)
         let item = VaultItem.login(title: "Bank", username: "neil", password: "base-pw")
         a.write(item); try s.sync(a); try s.sync(b)
         var x = item; x.fields[1].value = "mac-pw"; a.write(x)
@@ -84,12 +70,9 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(b.conflicts.isEmpty)
     }
 
-    func testTagSetMerge() {
-        XCTAssertEqual(MergeEngine.mergeList(["a", "b"], ["a", "b", "c"], ["b", "d"]), ["b", "c", "d"])
-    }
-
-    func testDeleteVsEditKeepsEditAndDeleteVsUnchangedDeletes() throws {
-        let (a, b, s) = pair()
+    static func deleteVsEdit(_ make: Factory) throws {
+        let key = SymmetricKey(size: .bits256)
+        let (a, b, s) = try pair(make, key)
         let i1 = VaultItem.apiToken(title: "T1", token: "tok-1-original")
         let i2 = VaultItem.apiToken(title: "T2", token: "tok-2-original")
         a.write(i1); a.write(i2); try s.sync(a); try s.sync(b)
@@ -104,10 +87,11 @@ final class SyncTests: XCTestCase {
         }
     }
 
-    func testConvergenceRandomized() throws {
+    static func convergenceRandomized(_ make: Factory) throws {
         var rng = SystemRandomNumberGenerator()
-        let (a, b, s) = pair()
-        let c = SyncReplica(device: DeviceID("ipad"), key: key)
+        let key = SymmetricKey(size: .bits256)
+        let (a, b, s) = try pair(make, key)
+        let c = try make(DeviceID("ipad"), key)
         let seed = (0..<5).map { VaultItem.login(title: "S\($0)", username: "u", password: "p\($0)") }
         for i in seed { a.write(i) }
         try s.sync(a); try s.sync(b); try s.sync(c)
@@ -137,4 +121,38 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(a.liveItems.map(\.tags), c.liveItems.map(\.tags))
         XCTAssertTrue(a.pending.isEmpty && b.pending.isEmpty && c.pending.isEmpty)
     }
+}
+
+final class SyncTests: XCTestCase {
+    let key = SymmetricKey(size: .bits256)
+    func memory(_ device: DeviceID, _ key: SymmetricKey) throws -> SyncReplicaDriving {
+        SyncReplica(device: device, key: key)
+    }
+
+    func testLamportClock() {
+        var c = LamportClock(); c.tick(); c.observe(10); XCTAssertEqual(c.tick(), 11)
+        XCTAssertLessThan(Stamp(lamport: 5, device: DeviceID("a")), Stamp(lamport: 5, device: DeviceID("b")))
+        XCTAssertLessThan(Stamp(lamport: 4, device: DeviceID("z")), Stamp(lamport: 5, device: DeviceID("a")))
+    }
+
+    func testRecordEncryptionAndTombstone() throws {
+        let item = VaultItem.login(title: "Site", username: "u", password: "p-secret")
+        let meta = RecordMeta(id: item.id, revision: 1, stamp: Stamp(lamport: 1, device: DeviceID("a")))
+        let rec = try SyncRecord.seal(item, meta: meta, key: key)
+        XCTAssertFalse(String(decoding: rec.ciphertext!, as: UTF8.self).contains("p-secret"))
+        XCTAssertEqual(try rec.open(key: key), item)
+        XCTAssertThrowsError(try rec.open(key: SymmetricKey(size: .bits256)))
+        var moved = rec; moved.meta.id = UUID()   // ciphertext bound to record id
+        XCTAssertThrowsError(try moved.open(key: key))
+        var tomb = meta; tomb.deleted = true
+        XCTAssertNil(try SyncRecord.seal(item, meta: tomb, key: key).ciphertext)
+    }
+
+    func testDisjointFieldEditsBothSurvive() throws { try SyncReplicaChecks.disjointFieldEdits(memory) }
+    func testSameFieldConflictHigherStampWinsLoserKeptInHistory() throws { try SyncReplicaChecks.sameFieldConflict(memory) }
+    func testTagSetMerge() {
+        XCTAssertEqual(MergeEngine.mergeList(["a", "b"], ["a", "b", "c"], ["b", "d"]), ["b", "c", "d"])
+    }
+    func testDeleteVsEditKeepsEditAndDeleteVsUnchangedDeletes() throws { try SyncReplicaChecks.deleteVsEdit(memory) }
+    func testConvergenceRandomized() throws { try SyncReplicaChecks.convergenceRandomized(memory) }
 }

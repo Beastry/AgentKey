@@ -68,6 +68,18 @@ public final class Vault: @unchecked Sendable {
         return (v, secretKey)
     }
 
+    /// Decrypt an envelope in memory. Does not migrate a legacy KDF and does not write the file.
+    /// The SQLite importer uses this so a failed or successful import cannot rewrite `vault.akv`.
+    static func unlockInMemory(at url: URL, password: String, secretKey: SecretKey) throws -> Vault {
+        let f = try readFile(url)
+        let auk = try KeyHierarchy.accountUnlockKey(password: password, secretKey: secretKey, accountID: f.accountID, params: f.kdf)
+        guard let raw = try? KeyHierarchy.open(f.wrappedVaultKey, key: auk, aad: vkAAD(f.vaultID)) else { throw VaultError.badPassword }
+        return Vault(url: url, file: f, vk: SymmetricKey(data: raw))
+    }
+
+    /// Vault key for a one-shot copy into the SQLite record store. Not persisted in the clear.
+    var recordStoreKey: SymmetricKey { vk }
+
     public static func unlock(at url: URL, password: String, secretKey: SecretKey) throws -> Vault {
         let f = try readFile(url)
         let auk = try KeyHierarchy.accountUnlockKey(password: password, secretKey: secretKey, accountID: f.accountID, params: f.kdf)
