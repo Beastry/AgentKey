@@ -20,6 +20,7 @@ USAGE
   agentkey add totp   <title> [--secret BASE32|otpauth://...]
                title may also be given as --title T; common: [--modes run,totp,reveal]  (agent release modes allowed on this item)
   agentkey list [--json]
+  agentkey search <query> [--json]               metadata only (id, title, urls, kind); no passwords, tokens, or TOTP seeds
   agentkey get ak://<item>[/<field>]             plaintext via daemon (mode=reveal, OFF by default)
   agentkey totp ak://<item>                      current code via daemon (approval-gated)
   agentkey exec --env NAME=ak://item[/field] [--env ...] -- <cmd> [args...]
@@ -48,7 +49,7 @@ SYNC (no cloud, no server: your devices + an always-on home node, e.g. a Mac min
 
 Agent label: --agent L, else $AGENTKEY_AGENT, else "cli:<parent>".
 Output: --json (or AGENTKEY_OUTPUT=json) for JSON on every command; metadata commands
-  (status/list/add/init/unlock/lock/audit) default to JSON when stdout is not a TTY. --text forces text.
+  (status/list/search/add/init/unlock/lock/audit) default to JSON when stdout is not a TTY. --text forces text.
   Errors in JSON: {"ok":false,"error":{"code":"POLICY_DENIED","exit":65,"message":...}}.
   exec: child output stays on stdout/stderr; JSON metadata/errors go to stderr.
 Exit codes: 0 ok, 64 USAGE, 65 POLICY_DENIED, 66 USER_DENIED/BAD_PASSWORD, 67 TIMEOUT,
@@ -64,7 +65,8 @@ argv.removeFirst()
 
 // Commands whose stdout is the secret/value itself stay raw when piped unless --json is given,
 // so `X=$(agentkey get ...)` keeps working. Everything else defaults to JSON when piped.
-let rawValueCommands: Set<String> = ["get", "totp", "generate", "exec", "run", "help", "-h", "--help"]  // import/health/plan auto-JSON when piped
+// `search` is metadata (same shape as `list`) and auto-JSON when piped.
+let rawValueCommands: Set<String> = ["get", "totp", "generate", "exec", "run", "help", "-h", "--help"]  // import/health/plan/search auto-JSON when piped
 do {
     // only look at flags before a `--` (exec passes the rest to the child)
     let head = argv.firstIndex(of: "--").map { Array(argv[..<$0]) } ?? argv
@@ -264,6 +266,26 @@ case "list":
     for i in items.sorted(by: { $0.title.lowercased() < $1.title.lowercased() }) {
         let k = i.kind.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)
         print("\(k) \(i.ref)  [\(i.agentModes.map(\.rawValue).joined(separator: ","))]\(i.username.map { "  " + $0 } ?? "")")
+    }
+
+case "search":
+    guard let query = argv.first, !query.hasPrefix("-") else { die("search needs a query: agentkey search <query>") }
+    argv.removeFirst()
+    if let extra = argv.first { die("unexpected argument: \(extra)") }
+    let r = rpc(client(), "search", ["query": query, "agent": agentLabel()])
+    let s = r["items"] ?? "[]"
+    let payload = Data(s.utf8)
+    let items: [ItemOverview] = (try? JSONDecoder().decode([ItemOverview].self, from: payload)) ?? []
+    if Out.json {
+        let arr = (try? JSONSerialization.jsonObject(with: payload)) ?? []
+        Out.emit(["items": arr, "count": items.count])
+        break
+    }
+    for i in items {
+        let k = i.kind.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)
+        let urls = i.urls.joined(separator: ",")
+        let modes = i.agentModes.map(\.rawValue).joined(separator: ",")
+        print("\(k) \(i.id.uuidString)  \(i.title)  \(i.ref)  [\(modes)]\(i.username.map { "  " + $0 } ?? "")\(urls.isEmpty ? "" : "  " + urls)")
     }
 
 case "get":

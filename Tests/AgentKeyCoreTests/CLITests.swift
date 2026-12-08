@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import AgentKeyCore
 
 /// End-to-end tests that run the built `agentkey` / `agentkeyd` binaries.
 final class CLITests: XCTestCase {
@@ -207,5 +208,186 @@ final class CLITests: XCTestCase {
         XCTAssertTrue(audit.contains("plan_action_applied") && audit.contains("plan_created"))
         XCTAssertEqual(((try json(try run(["audit", "verify", "--json"]).out))["audit"] as? [String: Any])?["intact"] as? Bool, true)
         #endif
+    }
+
+    func testSearchReturnsMetadataAndDropsStaleTitleURL() throws {
+        let exampleSecret = "example-secret-ZZ9-not-printed"
+        let githubSecret = "github-secret-ZZ9-not-printed"
+        let totpSeed = "JBSWY3DPEHPK3PXP"
+
+        let missing = try run(["search", "example.com", "--json"])
+        XCTAssertEqual(missing.code, 69)
+        let missingErr = try XCTUnwrap(try json(missing.out)["error"] as? [String: Any])
+        XCTAssertEqual(missingErr["code"] as? String, "DAEMON_UNAVAILABLE")
+        XCTAssertEqual(missingErr["exit"] as? Int, 69)
+
+        let usage = try run(["search", "--json"])
+        XCTAssertEqual(usage.code, 64)
+        XCTAssertEqual((try json(usage.out)["error"] as? [String: Any])?["code"] as? String, "USAGE")
+
+        try startDaemon()
+        let noVault = try run(["search", "example.com", "--json"])
+        XCTAssertEqual(noVault.code, 69)
+        XCTAssertEqual((try json(noVault.out)["error"] as? [String: Any])?["code"] as? String, "LOCKED")
+
+        XCTAssertEqual(try run(["init", "--json"]).code, 0)
+        let stillLocked = try run(["search", "example.com", "--json"])
+        XCTAssertEqual(stillLocked.code, 69)
+        XCTAssertEqual((try json(stillLocked.out)["error"] as? [String: Any])?["code"] as? String, "LOCKED")
+
+        XCTAssertEqual(try run(["unlock"]).code, 0)
+        XCTAssertEqual(try run(["add", "login", "Example Mail", "--username", "ada", "--password", exampleSecret, "--url", "https://www.example.com/login"]).code, 0)
+        XCTAssertEqual(try run(["add", "login", "GitHub", "--username", "bob", "--password", githubSecret, "--url", "https://github.com"]).code, 0)
+        XCTAssertEqual(try run(["add", "totp", "Example OTP", "--secret", totpSeed]).code, 0)
+
+        let hit = try run(["search", "example.com", "--json"])
+        XCTAssertEqual(hit.code, 0, hit.out + hit.err)
+        try assertSearch(hit.out, count: 1, title: "Example Mail", url: "https://www.example.com/login")
+        try assertNoSecrets(hit.out + hit.err, secrets: [exampleSecret, githubSecret, totpSeed])
+
+        let normalized = try run(["search", "https://www.Example.com/login", "--json"])
+        XCTAssertEqual(normalized.code, 0, normalized.out + normalized.err)
+        try assertSearch(normalized.out, count: 1, title: "Example Mail", url: "https://www.example.com/login")
+
+        let other = try run(["search", "github.com", "--json"])
+        XCTAssertEqual(other.code, 0, other.out + other.err)
+        try assertSearch(other.out, count: 1, title: "GitHub", url: "https://github.com")
+        XCTAssertFalse(other.out.contains("Example Mail"))
+
+        let none = try run(["search", "nomatch.invalid", "--json"])
+        XCTAssertEqual(none.code, 0, none.out + none.err)
+        XCTAssertEqual(try json(none.out)["count"] as? Int, 0)
+        XCTAssertEqual((try json(none.out)["items"] as? [Any])?.isEmpty, true)
+
+        let text = try run(["search", "example.com", "--text"])
+        XCTAssertEqual(text.code, 0, text.err)
+        XCTAssertTrue(text.out.contains("Example Mail"))
+        XCTAssertTrue(text.out.contains("https://www.example.com/login"))
+        XCTAssertFalse(text.out.contains("GitHub"))
+        try assertNoSecrets(text.out + text.err, secrets: [exampleSecret, githubSecret, totpSeed])
+
+        try assertMCPSearch(query: "example.com", count: 1, title: "Example Mail", absent: ["GitHub", exampleSecret, githubSecret, totpSeed])
+
+        do {
+            let vault = try Vault.openStorage(directory: home, password: env["AGENTKEY_PASSWORD"] ?? "", secretKey: try secretKey())
+            defer { vault.recordStore?.close() }
+            var item = try XCTUnwrap(try vault.items().first { $0.title == "Example Mail" })
+            item.title = "Renamed Inbox"
+            item.urls = ["https://github.com/agentkey"]
+            try vault.upsert(item)
+        }
+
+        let stale = try run(["search", "example.com", "--json"])
+        XCTAssertEqual(stale.code, 0, stale.out + stale.err)
+        XCTAssertEqual(try json(stale.out)["count"] as? Int, 0)
+        try assertNoSecrets(stale.out, secrets: [exampleSecret, githubSecret, totpSeed])
+
+        let renamed = try run(["search", "Renamed Inbox", "--json"])
+        XCTAssertEqual(renamed.code, 0, renamed.out + renamed.err)
+        try assertSearch(renamed.out, count: 1, title: "Renamed Inbox", url: "https://github.com/agentkey")
+        XCTAssertFalse(renamed.out.contains("example.com"))
+        try assertNoSecrets(renamed.out + renamed.err, secrets: [exampleSecret, githubSecret, totpSeed])
+
+        let both = try run(["search", "github.com", "--json"])
+        XCTAssertEqual(both.code, 0, both.out + both.err)
+        XCTAssertEqual(try json(both.out)["count"] as? Int, 2)
+        try assertNoSecrets(both.out, secrets: [exampleSecret, githubSecret, totpSeed])
+
+        try assertMCPSearch(query: "example.com", count: 0, title: nil, absent: [exampleSecret, githubSecret, totpSeed, "Example Mail"])
+
+        XCTAssertEqual(try run(["lock", "--json"]).code, 0)
+        let locked = try run(["search", "github.com", "--json"])
+        XCTAssertEqual(locked.code, 69)
+        XCTAssertEqual((try json(locked.out)["error"] as? [String: Any])?["code"] as? String, "LOCKED")
+    }
+
+    func secretKey() throws -> SecretKey {
+        let raw = try String(contentsOf: home.appendingPathComponent("secret-key.txt"), encoding: .utf8)
+        let formatted = raw.split(separator: " ").dropFirst().joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return try XCTUnwrap(SecretKey(formatted: formatted))
+    }
+
+    func assertSearch(_ output: String, count: Int, title: String, url: String) throws {
+        let body = try json(output)
+        XCTAssertEqual(body["ok"] as? Bool, true)
+        XCTAssertEqual(body["count"] as? Int, count)
+        let items = try XCTUnwrap(body["items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, count)
+        let item = try XCTUnwrap(items.first { $0["title"] as? String == title })
+        XCTAssertEqual(item["kind"] as? String, "login")
+        XCTAssertNotNil(UUID(uuidString: item["id"] as? String ?? ""))
+        XCTAssertEqual(item["urls"] as? [String], [url])
+        let fields = try XCTUnwrap(item["fields"] as? [[String: Any]])
+        XCTAssertFalse(fields.contains { $0["value"] != nil })
+        XCTAssertNil(item["password"])
+        XCTAssertNil(item["token"])
+        XCTAssertNil(item["notes"])
+    }
+
+    func assertNoSecrets(_ output: String, secrets: [String]) throws {
+        for secret in secrets {
+            XCTAssertFalse(output.contains(secret), "secret leaked: \(secret)")
+        }
+    }
+
+    func assertMCPSearch(query: String, count: Int, title: String?, absent: [String]) throws {
+        guard FileManager.default.isExecutableFile(atPath: bin.appendingPathComponent("agentkey-mcp").path) else {
+            throw XCTSkip("agentkey-mcp binary not found")
+        }
+        let replies = try mcp([
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [String: Any]()],
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": [
+                "name": "search_items",
+                "arguments": ["query": query],
+            ]],
+        ])
+        let listed = try XCTUnwrap(replies.first { $0["id"] as? Int == 1 })
+        let tools = try XCTUnwrap((listed["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        let tool = try XCTUnwrap(tools.first { $0["name"] as? String == "search_items" })
+        let description = try XCTUnwrap(tool["description"] as? String)
+        XCTAssertTrue(description.localizedCaseInsensitiveContains("never secret plaintext") || description.contains("never secret plaintext"))
+        let called = try XCTUnwrap(replies.first { $0["id"] as? Int == 2 })
+        let result = try XCTUnwrap(called["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, false)
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        let items = try XCTUnwrap(structured["items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, count)
+        if let title {
+            let item = try XCTUnwrap(items.first { $0["title"] as? String == title })
+            XCTAssertNotNil(item["id"] as? String)
+            XCTAssertNotNil(item["urls"])
+            XCTAssertEqual(item["kind"] as? String, "login")
+        }
+        let blob = String(describing: replies)
+        for secret in absent {
+            XCTAssertFalse(blob.contains(secret), "mcp leaked or mismatched: \(secret)")
+        }
+    }
+
+    func mcp(_ lines: [[String: Any]]) throws -> [[String: Any]] {
+        let p = Process()
+        p.executableURL = bin.appendingPathComponent("agentkey-mcp")
+        p.arguments = ["--agent", "cli-test"]
+        p.environment = env
+        let input = Pipe(), output = Pipe(), err = Pipe()
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = err
+        try p.run()
+        for obj in lines {
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            input.fileHandleForWriting.write(data + Data([0x0a]))
+        }
+        try input.fileHandleForWriting.close()
+        let od = output.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        let text = String(decoding: od, as: UTF8.self)
+        var parsed: [[String: Any]] = []
+        for line in text.split(separator: "\n") where !line.isEmpty {
+            parsed.append(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]))
+        }
+        return parsed
     }
 }

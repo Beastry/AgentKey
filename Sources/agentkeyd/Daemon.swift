@@ -132,6 +132,18 @@ final class Daemon: @unchecked Sendable {
                 log("list", agent: agent, detail: "\(items.count) items", peer: peer)
                 return RPCMessage(id: req.id, result: ["items": json])
 
+            case "search":
+                // Metadata only: ItemOverview has ids, titles, urls, and field labels — never values.
+                guard let query = req.params["query"] else { throw RPCError(.usage, "query required") }
+                let items: [ItemOverview] = try withVault { v in
+                    let ids = try v.candidateIDs(matching: query)
+                    return try ids.compactMap { id in try v.item(id: id)?.overview }
+                        .sorted { ($0.title.lowercased(), $0.id.uuidString) < ($1.title.lowercased(), $1.id.uuidString) }
+                }
+                let json = String(decoding: try JSONEncoder().encode(items), as: UTF8.self)
+                log("search", agent: agent, detail: "\(items.count) items", peer: peer)
+                return RPCMessage(id: req.id, result: ["items": json])
+
             case "release", "totp":
                 guard let refS = req.params["ref"], let ref = ItemRef(refS) else { throw RPCError(.usage, "ref required") }
                 let mode: ReleaseMode = req.method == "totp" ? .totp : (ReleaseMode(rawValue: req.params["mode"] ?? "") ?? .reveal)
