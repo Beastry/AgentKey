@@ -19,13 +19,21 @@ public enum RecordStoreError: Error, Equatable, CustomStringConvertible {
 }
 
 /// Where the SQLite record store file lives.
-/// TODO(mac): use the App Group container `group.com.neardws.agentkey` and set
-/// `NSFileProtectionComplete` on the database file. This stage takes an explicit
-/// directory (tests and Linux use a temp directory) and sets mode 0600.
+///
+/// Linux and macOS both use a normal directory (mode 0700) and `records.sqlite` (mode 0600).
+/// The product path is ``AKPaths/recordStore``. TODO(mac): use the App Group container
+/// `group.com.neardws.agentkey` and set `NSFileProtectionComplete` on the database file.
 public enum RecordStoreLocation {
-    public static func databaseURL(directory: URL, filename: String = "records.sqlite") -> URL {
+    public static func databaseURL(directory: URL, filename: String = AKPaths.recordStoreFilename) -> URL {
         directory.appendingPathComponent(filename)
     }
+}
+
+/// Vault header stored in `meta`, plus the device id the file was created with.
+/// Ciphertext records are not part of this value. Readable without the vault key.
+public struct RecordStoreHeader: Sendable {
+    public var file: VaultFile
+    public var device: DeviceID
 }
 
 /// SQLite record store with the same sync state machine as in-memory `SyncReplica`.
@@ -171,7 +179,7 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
         require { try deleteThrowing(id) }
     }
 
-    private func deleteThrowing(_ id: UUID) throws {
+    func deleteThrowing(_ id: UUID) throws {
         try mutate {
             guard let prev = try loadRecord(id) else { return }
             let meta = RecordMeta(id: id, revision: prev.meta.revision + 1,
@@ -355,11 +363,73 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
 
     // MARK: one-shot JSON vault import
 
+    /// Create an empty record store and write the vault header into `meta`.
+    /// Removes a partial file if header setup fails. Does not write a JSON envelope.
+    static func createEmpty(device: DeviceID, key: SymmetricKey, header: VaultFile, at url: URL) throws -> SQLiteSyncReplica {
+        if FileManager.default.fileExists(atPath: url.path) {
+            throw RecordStoreError.exists(url.path)
+        }
+        let replica: SQLiteSyncReplica
+        do {
+            replica = try SQLiteSyncReplica(device: device, key: key, at: url)
+        } catch {
+            removeDatabaseFiles(url)
+            throw error
+        }
+        do {
+            try replica.storeVaultHeader(header)
+        } catch {
+            replica.close()
+            removeDatabaseFiles(url)
+            throw error
+        }
+        return replica
+    }
+
+    /// Read `vault_id`, `account_id`, `kdf`, `wrapped_vk`, and `device` without the vault key.
+    /// Opens the file read-only so a rejected password cannot change its bytes.
+    public static func readHeader(at url: URL) throws -> RecordStoreHeader {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw RecordStoreError.corrupt("no record store at \(url.path)")
+        }
+        let db = try SQLiteConnection(path: url.path, readOnly: true)
+        defer { db.close() }
+        func blob(_ key: String) throws -> Data? {
+            var found: Data?
+            var saw = false
+            try db.query("SELECT value FROM meta WHERE key = ?", bind: { try $0.bindText(1, key) }, row: {
+                found = $0.columnBlob(0)
+                saw = true
+            })
+            return saw ? found : nil
+        }
+        func text(_ key: String) throws -> String? {
+            guard let data = try blob(key), !data.isEmpty else { return nil }
+            return String(decoding: data, as: UTF8.self)
+        }
+        guard let deviceRaw = try text(Meta.device),
+              let vaultRaw = try text(Meta.vaultID), let vaultID = UUID(uuidString: vaultRaw),
+              let accountRaw = try text(Meta.accountID), let accountID = UUID(uuidString: accountRaw),
+              let kdfBlob = try blob(Meta.kdf),
+              let wrapped = try blob(Meta.wrappedVK)
+        else { throw RecordStoreError.corrupt("record store missing vault header at \(url.path)") }
+        let kdf = try JSONDecoder().decode(KDFParams.self, from: kdfBlob)
+        var file = VaultFile(vaultID: vaultID, accountID: accountID, kdf: kdf, wrappedVaultKey: wrapped, items: [], updatedAt: Date())
+        if let format = try text(Meta.vaultFormat), !format.isEmpty { file.format = format }
+        return RecordStoreHeader(file: file, device: DeviceID(deviceRaw))
+    }
+
+    func updateVaultHeader(_ file: VaultFile) throws {
+        try storeVaultHeader(file)
+    }
+
     /// Copy an unlocked JSON envelope into a new SQLite record store.
     ///
     /// Reads `source` in memory (`Vault.unlockInMemory` — no KDF migration, no write).
     /// On failure, deletes a partial database and leaves `source` untouched.
     /// Refuses when `destination` already exists or is the same path as `source`.
+    /// `Vault.openStorage` is the product caller: it then uses the SQLite file and,
+    /// if the copied header is still PBKDF2, rewraps only that SQLite header.
     public static func importUnlockedJSONVault(at source: URL, password: String, secretKey: SecretKey,
                                                device: DeviceID, to destination: URL) throws -> SQLiteSyncReplica {
         let sourceURL = source.standardizedFileURL
@@ -504,7 +574,7 @@ public final class SQLiteSyncReplica: SyncReplicaDriving, @unchecked Sendable {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    private static func removeDatabaseFiles(_ url: URL) {
+    static func removeDatabaseFiles(_ url: URL) {
         let fm = FileManager.default
         try? fm.removeItem(at: url)
         for suffix in ["-journal", "-wal", "-shm"] {

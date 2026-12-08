@@ -110,12 +110,11 @@ final class Daemon: @unchecked Sendable {
 
             case "unlock":
                 guard let pw = req.params["password"] else { throw RPCError(.usage, "password required") }
-                let url = AKPaths.vault
-                let acct = try Vault.accountID(at: url)
+                let acct = try Vault.accountID(in: AKPaths.home)
                 guard let sk = req.params["secretKey"].flatMap(SecretKey.init(formatted:)) ?? SecretKeyStore.load(account: acct)
                 else { throw RPCError(.usage, "Secret Key not found in Keychain; pass it with --secret-key") }
                 let v: Vault
-                do { v = try Vault.unlock(at: url, password: pw, secretKey: sk) }
+                do { v = try Vault.openStorage(directory: AKPaths.home, password: pw, secretKey: sk) }
                 catch { log("unlock_failed", agent: agent, peer: peer); throw RPCError(.userDenied, "\(error)") }
                 let a = try AuditLog(url: AKPaths.audit, chainKey: v.auditKey)
                 lock.withLock { vault = v; audit = a }
@@ -308,7 +307,7 @@ final class Daemon: @unchecked Sendable {
                 // Show a one-time pairing code on THIS device (normally the home node). Human-only.
                 let node = try requireSync()
                 if node.replica == nil {
-                    guard let vid = try? Vault.vaultID(at: AKPaths.vault) else { throw RPCError(.notFound, "no vault; run `agentkey init` first") }
+                    guard let vid = try? Vault.vaultID(in: AKPaths.home) else { throw RPCError(.notFound, "no vault; run `agentkey init` first") }
                     _ = try node.initHome(vaultID: vid)
                     reconcileVault()
                 }
@@ -328,7 +327,7 @@ final class Daemon: @unchecked Sendable {
             case "device.pair.join":
                 let node = try requireSync()
                 guard let uri = req.params["uri"], let payload = try? PairingPayload(uri: uri) else { throw RPCError(.usage, "invalid pairing code") }
-                guard let vid = try? Vault.vaultID(at: AKPaths.vault) else { throw RPCError(.notFound, "no local vault; run `agentkey init` first") }
+                guard let vid = try? Vault.vaultID(in: AKPaths.home) else { throw RPCError(.notFound, "no local vault; run `agentkey init` first") }
                 _ = vid   // local vault id may differ from the group's; the bridge merges items by id
                 try await humanApprove("join the sync group of \(PromptSanitizer.clean(payload.nodeName, max: 40)) (fingerprint \(payload.fingerprint))", ref: "device_pair_join", agent: agent, conn: conn, peer: peer)
                 do { _ = try node.join(payload) } catch { throw RPCError(.userDenied, "pairing failed: \(error)") }

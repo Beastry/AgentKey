@@ -53,7 +53,7 @@ App、扩展、守护进程通过 App Group 共享同一个加密记录库；扩
 
 ## A4. 本地存储：加密记录库（替代 v0.1 的单文件 JSON 信封）
 
-v0.1 使用一个 JSON 信封文件（`vault.akv`），便于原型；Phase 2 起改为 **SQLite 记录库**（App Group 容器内，`NSFileProtectionComplete` / Data Protection），设计为与同步记录 `SyncRecord` 一一对应：
+v0.1 使用一个 JSON 信封文件（`vault.akv`），便于原型。运行时默认现已是 **SQLite 记录库** `records.sqlite`（`AKPaths.recordStore`：macOS `~/Library/Application Support/AgentKey/records.sqlite`，Linux `$XDG_DATA_HOME/agentkey/records.sqlite` 或 `~/.local/share/agentkey/records.sqlite`，`AGENTKEY_HOME` 可覆盖；文件 0600，目录 0700）。设计上的最终位置仍是 App Group 容器加 `NSFileProtectionComplete`，该装配仍为 TODO(mac)。记录与同步记录 `SyncRecord` 一一对应：
 
 ```sql
 CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB);          -- accountID, kdf 参数, wrappedVK, deviceID, lamport, engineState
@@ -81,7 +81,7 @@ CREATE TABLE search_index(           -- 加密的搜索索引（标题/域名 to
 - 写入流程：`lamport += 1` → 生成新 `revision` → 加密 → `pending=1` → 通知同步引擎。
 - 删除 = 写墓碑（`deleted=1, ct=NULL`），墓碑保留 ≥ 90 天后再真正清除（保证离线设备能收到删除）；条目层面另有"废纸篓"（`trashedAt`，可恢复，默认 30 天后由健康分析建议清除）。
 - 历史：条目内部保存最近 20 次被替换的秘密值（加密在条目内），用于合并冲突、清理计划与轮换的撤销。
-- 代码现状：`SQLiteSyncReplica`（系统 `sqlite3` C API，无 ORM）已落地 `meta` / `records` / `bases` / `search_index`，并与内存 `SyncReplica` 跑同一套同步 / 合并测试（写入 lamport/revision、墓碑、服务端单基线 `pending`）。按 peer 的三方基线与 `seq` 增量拉取另有测试。`bases.key_version` 是相对上表草案多出的一列。`search_index` 本阶段只建表不写入（AutoFill 属 Phase 3）。现有 `vault.akv` 仍是 JSON 信封；`importUnlockedJSONVault` 把已解锁信封一次性导入新的 SQLite 文件（内存解密、不迁移 KDF、不写源文件；失败删除半成品）。App Group 容器与 `NSFileProtectionComplete` 标 `TODO(mac)`，调用方传入目录（测试用临时目录），文件模式 0600。
+- 代码现状：运行时默认已是 SQLite。`agentkey init` 创建 `records.sqlite`，不写 `vault.akv`。`Vault.createRecordStore` / `openStorage` / `unlockRecordStore` 让条目增删改查走 `SQLiteSyncReplica`（密文列 `ct`，删除写墓碑 `deleted=1, ct=NULL`，本地写入带 `pending` 和 `seq`）。CLI / MCP 的 `list`、`add`、`exec` 对外不变；daemon 解锁后的读写也走这份库。若数据目录已有 `vault.akv` 且还没有 SQLite，解锁成功后调用 `importUnlockedJSONVault`（内存解密、不写源文件；失败删除半成品）。源文件字节若发生变化会被快照还原。导入后的默认库是 SQLite；两边都存在时只打开 SQLite，不再读信封。复制进 SQLite 的头若仍是 PBKDF2，只在 SQLite `meta` 里重包裹为 Argon2id，不回写信封。`SQLiteSyncReplica`（系统 `sqlite3` C API，无 ORM）已落地 `meta` / `records` / `bases` / `search_index`，并与内存 `SyncReplica` 跑同一套同步 / 合并测试。按 peer 的三方基线与 `seq` 增量拉取另有测试。`bases.key_version` 是相对上表草案多出的一列。`search_index` 本阶段只建表不写入（AutoFill 属 Phase 3）。保险库与 P2P 副本的对账仍是 HMAC 快照；本地写入先落在 SQLite 记录库上（`pending` / `seq` 可见），再抄进 peer replica。App Group 容器与 `NSFileProtectionComplete` 仍为 `TODO(mac)`。Linux 与 macOS 都用上述普通目录。
 
 ## A5. 同步：家庭节点 + 点对点（不用任何外部服务）
 

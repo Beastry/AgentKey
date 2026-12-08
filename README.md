@@ -19,7 +19,9 @@ AutoFill everywhere on Mac, iPhone and iPad · end-to-end encrypted peer-to-peer
 > transport are tested on Linux; Bonjour / Network.framework transports and Secure-Enclave key storage still need Mac
 > validation. New vaults derive the master password with **Argon2id** (64 MiB, t=3, p=4).
 > A vault created with PBKDF2-HMAC-SHA256 migrates to Argon2id on the next successful unlock
-> with the same password. Not audited.
+> with the same password. The runtime vault is **SQLite** (`records.sqlite` in the data directory, mode 0600).
+> `agentkey init` creates that file. An existing `vault.akv` is imported read-only on the next successful unlock
+> (the source bytes stay as they were) and SQLite is used after that. Not audited.
 
 [中文说明](#中文说明) · [Design doc (zh)](docs/DESIGN.zh.md) · [Security](SECURITY.md) · [License](#license)
 
@@ -44,11 +46,14 @@ AutoFill everywhere on Mac, iPhone and iPad · end-to-end encrypted peer-to-peer
  └───────────────┬─────────────────────────────────────────────────┘
                  │ AgentKeyCore
  ┌───────────────▼─────────────────────────────────────────────────┐
- │ vault.akv  JSON envelope, AES-256-GCM per item (AAD = vault/item/rev)
- │ VK wrapped by AUK = KDF(master password) ⊕ HKDF(Secret Key)      │
- │ Secret Key in Keychain (ThisDeviceOnly, not synced)              │
+ │ records.sqlite  runtime default (mode 0600; directory 0700)     │
+ │  ciphertext column ct, tombstones, pending/seq                  │
+ │  VK in meta, AUK = Argon2id(password) ⊕ HKDF(Secret Key)        │
+ │  Secret Key in Keychain (ThisDeviceOnly, not synced)            │
+ │  legacy vault.akv: read-only import on unlock, bytes unchanged  │
+ │  TODO(mac): App Group + NSFileProtectionComplete                │
  └───────────────┬─────────────────────────────────────────────────┘
-                 │ vault ⇄ sync replica bridge (HMAC snapshot)
+                 │ vault ⇄ sync replica (HMAC snapshot; SQLite write is first)
  ┌───────────────▼─────────────────────────────────────────────────┐
  │ P2P sync: Noise XX (X25519/ChaChaPoly/SHA-256), per-device key   │
  │  ⇄ home node (agentkeyd --sync-node, TCP 7373) ⇄ other devices   │
@@ -180,6 +185,15 @@ when piped unless `--json` is given.
 boundaries. Secrets shorter than 8 characters are still redacted, but trigger a `SHORT_SECRET` warning because
 redaction of short values is unreliable.
 
+**Data directory.** `AGENTKEY_HOME` if set; otherwise `~/Library/Application Support/AgentKey` on macOS and
+`$XDG_DATA_HOME/agentkey` or `~/.local/share/agentkey` on Linux (`AKPaths.home`). The vault file is
+`records.sqlite` (`AKPaths.recordStore`), mode 0600. `agentkey init` creates it and does not write `vault.akv`.
+If `vault.akv` is already there and `records.sqlite` is not, the next successful `unlock` (or a local `add` /
+`import`) calls `importUnlockedJSONVault`: the envelope is decrypted in memory, SQLite becomes the default,
+and the source file's bytes are left unchanged. A failure deletes a partial database and does not rewrite
+`vault.akv`. When both files exist, SQLite is the one that is opened. App Group and `NSFileProtectionComplete`
+stay TODO(mac). Linux and macOS use this same directory layout.
+
 Optional policy: copy `Support/policy.example.json` to `~/Library/Application Support/AgentKey/policy.json`.
 
 ### MCP client config
@@ -200,7 +214,7 @@ Set the client's tool timeout ≥ 90 s — approvals wait up to 60 s.
 | 1.5 | Importers, vault health + cleanup plans, sync model (Lamport, tombstones, 3-way merge) | ✅ v0.2 |
 | 1.6 | No external services: home-node + P2P sync (Noise XX, QR pairing, revocation + key rotation), encrypted backup, `device`/`sync`/`backup` CLI; CloudKit demoted to an off-by-default legacy module | ✅ v0.3 (Bonjour discovery: Mac runtime validation pending) |
 | 1.7 | NAT traversal: STUN, candidate racing, BEP 44 DHT rendezvous, manual signalling, UDP hole punching + reliable UDP stream, `net probe` | ✅ (live STUN/DHT: Mac validation pending) |
-| 2 | Encrypted SQLite record store (✅ `SQLiteSyncReplica` on system sqlite3; same sync tests as in-memory `SyncReplica`; one-shot import from an unlocked `vault.akv` that does not modify the source. App Group / `NSFileProtectionComplete` still TODO(mac). `search_index` is created and left empty until AutoFill), Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 vaults migrate on unlock) | ⏳ |
+| 2 | Encrypted SQLite record store (✅ runtime default: `agentkey init` creates `records.sqlite`; `unlock` / `add` / `list` use it. Legacy `vault.akv` is imported read-only on unlock via `importUnlockedJSONVault` and is not rewritten. `SQLiteSyncReplica` on system sqlite3, same sync tests as in-memory `SyncReplica`. App Group / `NSFileProtectionComplete` still TODO(mac). `search_index` is created and left empty until AutoFill), Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 headers migrate on unlock — a legacy envelope's bytes stay put, and the Argon2id wrap is written into SQLite) | ⏳ |
 | 3 | iPhone / iPad / Mac apps, AutoFill extension (passwords + TOTP), menu-bar quick search, import wizard | ⏳ |
 | 4 | Passkeys provider, Safari web extension, Chrome extension | ⏳ |
 | 5 | Rotation assistant, `http`/`inject`/`fill` modes, grants & revoke, remote approval on iPhone, encrypted audit | ⏳ |
@@ -217,7 +231,8 @@ Agent 可以"使用"你的密码和 API Key，但每一次释放都必须由你�
 
 ### 安全模型（摘要）
 
-- **双因素密钥派生（2SKD）**：AUK = Argon2id(主密码) ⊕ HKDF(Secret Key)。只拿到加密的 vault 文件，没有本机 Secret Key 无法离线爆破。旧的 PBKDF2 库在用原口令成功解锁时改写成 Argon2id。
+- **双因素密钥派生（2SKD）**：AUK = Argon2id(主密码) ⊕ HKDF(Secret Key)。只拿到加密的记录库（`records.sqlite`，或尚未导入的 `vault.akv`），没有本机 Secret Key 无法离线爆破。旧的 PBKDF2 头在用原口令成功解锁时改为 Argon2id，写在 SQLite 的 `meta` 里；若来源是 `vault.akv`，该文件字节不变。
+- **默认存储**：`agentkey init` 创建数据目录下的 `records.sqlite`（0600）。已有 `vault.akv` 且还没有 SQLite 时，下次成功解锁只读导入，之后都用 SQLite。App Group / Data Protection 仍为 TODO(mac)。
 - **逐条加密**：每个条目 AES-256-GCM，AAD 绑定保险库 ID / 条目 ID / 版本号，防止密文互换。
 - **每次释放都要人确认**：每个请求新建 `LAContext`，复用时长 0，不允许退回登录密码；两种认证都不可用、超时（60 s）或非 GUI 会话时 **一律拒绝**。
 - **防伪造提示**：系统弹框里的 Agent 名、条目名经过净化（去掉控制字符 / 双向文字覆盖 / 零宽字符，并截断），并显示 4 位关联码，与终端里的码对照。
@@ -250,7 +265,7 @@ agentkey init && agentkey unlock && agentkey status
 
 Phase 1 ✅ Mac 核心 + Agent 通道 · Phase 1.5 ✅ 迁移导入、保险库体检与清理计划、同步模型（三方合并）·
 Phase 1.6 ✅ 零外部服务：家庭节点 + 点对点同步、二维码配对、撤销 + 密钥轮换、加密离线备份（Bonjour 待 Mac 验证）·
-Phase 2：加密 SQLite 记录库（✅ `SQLiteSyncReplica`，与内存 `SyncReplica` 同测；可从已解锁的 `vault.akv` 一次性导入且不改源文件；App Group / Data Protection 仍为 TODO(mac)；`search_index` 只建表，AutoFill 属 Phase 3）、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 库解锁时迁移）·
+Phase 2：加密 SQLite 记录库（✅ 运行时默认是 `records.sqlite`：`init` 创建，`unlock` / `add` / `list` 使用；旧 `vault.akv` 在解锁时只读导入且不改源文件；`SQLiteSyncReplica` 与内存 `SyncReplica` 同测；App Group / Data Protection 仍为 TODO(mac)；`search_index` 只建表，AutoFill 属 Phase 3）、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 头解锁时迁到 SQLite，信封字节保持不变）·
 Phase 3：iPhone / iPad / Mac App、自动填充扩展、菜单栏快速搜索 · Phase 4：通行密钥、Safari / Chrome 扩展 ·
 Phase 5：轮换助手、`http` 模式、iPhone 远程审批。
 

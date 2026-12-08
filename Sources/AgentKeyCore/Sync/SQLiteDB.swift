@@ -5,9 +5,13 @@ import Foundation
 final class SQLiteConnection {
     private var handle: OpaquePointer?
 
-    init(path: String) throws {
+    /// `readOnly` does not create the file and does not write it. Header reads before
+    /// a password check use this so a wrong password cannot change the database bytes.
+    init(path: String, readOnly: Bool = false) throws {
         var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let flags: Int32 = readOnly
+            ? SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         let rc: Int32 = path.withCString { sqlite3_open_v2($0, &db, flags, nil) }
         guard rc == SQLITE_OK, let db else {
             let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed (\(rc))"

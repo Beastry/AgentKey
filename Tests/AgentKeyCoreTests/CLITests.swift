@@ -54,6 +54,14 @@ final class CLITests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], "not JSON: \(s)")
     }
 
+    func assertRuntimeStoreIsSQLite() throws {
+        let sqlite = home.appendingPathComponent("records.sqlite")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sqlite.path), "init should create records.sqlite")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("vault.akv").path))
+        let mode = try FileManager.default.attributesOfItem(atPath: sqlite.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+    }
+
     func startDaemon() throws {
         let p = Process()
         p.executableURL = bin.appendingPathComponent("agentkeyd")
@@ -90,6 +98,7 @@ final class CLITests: XCTestCase {
 
     func testFullFlowPositionalTitleJSONAndShortSecretRedaction() throws {
         XCTAssertEqual(try run(["init", "--json"]).code, 0)
+        try assertRuntimeStoreIsSQLite()
         try startDaemon()
         XCTAssertEqual(try json(try run(["unlock"]).out)["locked"] as? Bool, false)
 
@@ -104,6 +113,8 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(try json(add.out)["ref"] as? String, "ak://Test")
         XCTAssertTrue(add.err.contains("SHORT_SECRET"))
         XCTAssertEqual(try run(["add", "token", "--title", "Long", "--token", "a-much-longer-token-value"]).code, 0)
+        let store = try Data(contentsOf: home.appendingPathComponent("records.sqlite"))
+        XCTAssertFalse(String(decoding: store, as: UTF8.self).contains("a-much-longer-token-value"))
         XCTAssertNotEqual(try run(["add", "token", "Test", "--token", "dup"]).code, 0)
 
         let list = try json(try run(["list", "--json"]).out)
@@ -154,11 +165,14 @@ final class CLITests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("vault.akv").path))
 
         XCTAssertEqual(try run(["init", "--json"]).code, 0)
+        try assertRuntimeStoreIsSQLite()
         let imp = try json(try run(["import", "chrome-csv", csv, "--json"]).out)
         XCTAssertEqual((imp["import"] as? [String: Any])?["imported"] as? Int, 2)
         // re-import: everything is already in the vault
         let again = try json(try run(["import", "auto", csv, "--json"]).out)
         XCTAssertEqual((again["import"] as? [String: Any])?["duplicatesOfExisting"] as? Int, 2)
+        let imported = try Data(contentsOf: home.appendingPathComponent("records.sqlite"))
+        XCTAssertFalse(String(decoding: imported, as: UTF8.self).contains("Fake-Chrome"))
         XCTAssertEqual(try run(["add", "login", "Reuse", "--username", "carol", "--password", "Fake-Chrome-2", "--url", "https://other.example.com"]).code, 0)
 
         try startDaemon()

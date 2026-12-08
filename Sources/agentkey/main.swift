@@ -11,7 +11,7 @@ let usage = """
 agentkey — Agent-Native password & secrets manager (CLI)
 
 USAGE
-  agentkey init                                  create vault + Secret Key (stored in Keychain)
+  agentkey init                                  create records.sqlite + Secret Key (stored in Keychain)
   agentkey unlock [--secret-key A1-...]          unlock agentkeyd (asks master password)
   agentkey lock | status
   agentkey add login  <title> --username U [--password P | --generate] [--url URL]
@@ -129,12 +129,12 @@ func rpc(_ c: DaemonClient, _ m: String, _ p: [String: String]) -> [String: Stri
 }
 
 func openVaultLocally() -> Vault {
-    let url = AKPaths.vault
-    guard let acct = try? Vault.accountID(at: url) else { die("no vault at \(url.path); run `agentkey init`") }
+    let home = AKPaths.home
+    guard let acct = try? Vault.accountID(in: home) else { die("no vault in \(home.path); run `agentkey init`") }
     let sk = opt("--secret-key").flatMap(SecretKey.init(formatted:)) ?? SecretKeyStore.load(account: acct)
     guard let sk else { die("Secret Key not found in Keychain; pass --secret-key") }
     let pw = readSecret("Master password: ", env: "AGENTKEY_PASSWORD")
-    do { return try Vault.unlock(at: url, password: pw, secretKey: sk) } catch { die("\(error)", .badPassword) }
+    do { return try Vault.openStorage(directory: home, password: pw, secretKey: sk) } catch { die("\(error)", .badPassword) }
 }
 
 func parseModes(_ s: String?, default d: [ReleaseMode]) -> [ReleaseMode] {
@@ -155,18 +155,22 @@ case "help", "-h", "--help":
     print(usage)
 
 case "init":
-    let url = AKPaths.vault
+    let url = AKPaths.recordStore
     if FileManager.default.fileExists(atPath: url.path) { die("vault already exists at \(url.path)", .exists) }
+    if FileManager.default.fileExists(atPath: AKPaths.vault.path) {
+        die("legacy vault exists at \(AKPaths.vault.path); run `agentkey unlock` to import it into \(url.path)", .exists)
+    }
     let pw = readSecret("New master password: ", env: "AGENTKEY_PASSWORD")
     if ProcessInfo.processInfo.environment["AGENTKEY_PASSWORD"] == nil {
         guard readSecret("Repeat master password: ") == pw else { die("passwords differ") }
     }
     guard pw.count >= 12 else { die("master password must be at least 12 characters") }
     do {
-        let (v, sk) = try Vault.create(at: url, password: pw)
+        let (v, sk) = try Vault.createRecordStore(at: url, password: pw)
         try SecretKeyStore.save(sk, account: v.file.accountID)
         if Out.json {
-            Out.emit(["vault": url.path, "accountID": v.file.accountID.uuidString, "secretKey": sk.formatted,
+            Out.emit(["vault": url.path, "recordStore": url.path, "backend": "sqlite",
+                      "accountID": v.file.accountID.uuidString, "secretKey": sk.formatted,
                       "secretKeyStoredIn": "keychain (this device only)"])
         } else {
             print("""
