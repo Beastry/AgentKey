@@ -32,6 +32,10 @@ let tools: [[String: Any]] = [
     ["name": "list_items",
      "description": "List AgentKey vault items (titles, refs, field ids, allowed release modes). Never returns secret values.",
      "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "description": "optional case-insensitive filter"]]]],
+    ["name": "search_items",
+     "description": "Search vault items by title or URL using the encrypted search index (same normalization as `agentkey search`: lowercase, host, punctuation split; every token must match). Returns metadata only — id, title, urls, kind, field ids — and never secret plaintext (no passwords, tokens, or TOTP seeds).",
+     "inputSchema": ["type": "object", "required": ["query"], "properties": [
+        "query": ["type": "string", "description": "Title, host, or URL. Does not search secret values."]]]],
     ["name": "run_with_secret",
      "description": "Run a command with secrets injected as environment variables (preferred: you never see the plaintext). Requires the user's Touch ID / Apple Watch approval on the Mac. Output is redacted.",
      "inputSchema": ["type": "object", "required": ["command", "env"], "properties": [
@@ -77,6 +81,27 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             let rows = items.map { ["id": $0.id.uuidString, "ref": $0.ref, "title": $0.title, "kind": $0.kind.rawValue,
                                     "fields": $0.fields.map(\.id), "modes": $0.agentModes.map(\.rawValue)] as [String: Any] }
             let text = items.isEmpty ? "No items." : items.map { "\($0.ref) (\($0.kind.rawValue)) fields=\($0.fields.map(\.id).joined(separator: ",")) modes=\($0.agentModes.map(\.rawValue).joined(separator: ","))" }.joined(separator: "\n")
+            return toolResult(text, structured: ["items": rows])
+
+        case "search_items":
+            guard let query = a["query"] as? String, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return toolResult("query required", isError: true)
+            }
+            let r = try withClient { try $0.call("search", ["query": query, "agent": agent]) }
+            let items = (try? JSONDecoder().decode([ItemOverview].self, from: Data((r["items"] ?? "[]").utf8))) ?? []
+            let rows = items.map { item -> [String: Any] in
+                var row: [String: Any] = [
+                    "id": item.id.uuidString, "ref": item.ref, "title": item.title, "kind": item.kind.rawValue,
+                    "urls": item.urls, "tags": item.tags,
+                    "fields": item.fields.map { ["id": $0.id, "label": $0.label, "concealed": $0.concealed] as [String: Any] },
+                    "modes": item.agentModes.map(\.rawValue),
+                ]
+                if let username = item.username { row["username"] = username }
+                return row
+            }
+            let text = items.isEmpty ? "No matches." : items.map {
+                "\($0.ref) (\($0.kind.rawValue)) \($0.title) urls=\($0.urls.joined(separator: ","))"
+            }.joined(separator: "\n")
             return toolResult(text, structured: ["items": rows])
 
         case "vault_health":
@@ -188,7 +213,7 @@ while let line = readLine(strippingNewline: true) {
             "protocolVersion": requested,
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "agentkey", "version": "0.4.0"],
-            "instructions": "Secrets require the user's Touch ID / Apple Watch approval on their Mac (may take up to 60s). Prefer run_with_secret so plaintext never enters your context."]])
+            "instructions": "Secrets require the user's Touch ID / Apple Watch approval on their Mac (may take up to 60s). Prefer run_with_secret so plaintext never enters your context. search_items returns metadata only and never secret plaintext."]])
     case "ping":
         send(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
     case "tools/list":

@@ -32,7 +32,7 @@ AutoFill everywhere on Mac, iPhone and iPad · end-to-end encrypted peer-to-peer
 ```
  ┌───────────── agent (Claude Code / Cursor / script) ─────────────┐
  │  agentkey exec --env TOKEN=ak://OpenAI -- curl ...               │
- │  agentkey-mcp  (MCP stdio: list_items / run_with_secret / ...)   │
+ │  agentkey-mcp  (MCP stdio: list_items / search_items / run_with_secret / ...)   │
  └───────────────┬─────────────────────────────────────────────────┘
                  │ Unix socket ~/Library/Application Support/AgentKey/agent.sock (0600, same uid only)
                  │ 4-byte length + JSON (JSON-RPC 2.0 semantics), "progress" notifications
@@ -101,6 +101,7 @@ agentkey add token --title OpenAI  # prompts for the token
 agentkey add login --title GitHub --username neardws --generate
 agentkey add totp  --title AWS --secret 'otpauth://totp/...'
 agentkey list
+agentkey search example.com        # metadata only (id, title, urls, kind). Never prints passwords, tokens, or TOTP seeds. Full AutoFill is still Phase 3.
 agentkey exec --agent claude-code --env OPENAI_API_KEY=ak://OpenAI -- python my_script.py
 agentkey totp ak://AWS
 agentkey generate --length 32
@@ -172,11 +173,11 @@ swallowed by a proxy/VPN — then use IPv6, a forwarded port, or Tailscale/WireG
 System Settings → Privacy & Security → Local Network. The App target needs `NSLocalNetworkUsageDescription` and
 `NSBonjourServices` — see `App/AgentKeyApp/Info.plist.template`.
 
-MCP tools: `list_items`, `run_with_secret`, `get_totp`, `get_secret` (off by default), `vault_health`,
+MCP tools: `list_items`, `search_items` (metadata only; no secret plaintext), `run_with_secret`, `get_totp`, `get_secret` (off by default), `vault_health`,
 `propose_cleanup`, `get_plan_status`. There is deliberately no tool to apply a plan.
 
 **Agent-native output:** every command accepts `--json` (or `AGENTKEY_OUTPUT=json`); metadata commands
-(`status`, `list`, `add`, `init`, `unlock`, `lock`, `audit`) emit JSON automatically when stdout is not a TTY.
+(`status`, `list`, `search`, `add`, `init`, `unlock`, `lock`, `audit`) emit JSON automatically when stdout is not a TTY.
 Errors look like `{"ok":false,"error":{"code":"POLICY_DENIED","exit":65,"message":"..."}}`. For `exec`, the child's
 output stays on stdout/stderr (redacted) and JSON metadata goes to stderr. `get`/`totp`/`generate` print the raw value
 when piped unless `--json` is given.
@@ -214,7 +215,7 @@ Set the client's tool timeout ≥ 90 s — approvals wait up to 60 s.
 | 1.5 | Importers, vault health + cleanup plans, sync model (Lamport, tombstones, 3-way merge) | ✅ v0.2 |
 | 1.6 | No external services: home-node + P2P sync (Noise XX, QR pairing, revocation + key rotation), encrypted backup, `device`/`sync`/`backup` CLI; CloudKit demoted to an off-by-default legacy module | ✅ v0.3 (Bonjour discovery: Mac runtime validation pending) |
 | 1.7 | NAT traversal: STUN, candidate racing, BEP 44 DHT rendezvous, manual signalling, UDP hole punching + reliable UDP stream, `net probe` | ✅ (live STUN/DHT: Mac validation pending) |
-| 2 | Encrypted SQLite record store (✅ runtime default: `agentkey init` creates `records.sqlite`; `unlock` / `add` / `list` use it. Legacy `vault.akv` is imported read-only on unlock via `importUnlockedJSONVault` and is not rewritten. `SQLiteSyncReplica` on system sqlite3, same sync tests as in-memory `SyncReplica`. App Group / `NSFileProtectionComplete` still TODO(mac). `search_index` is maintained on add, update, tombstone delete, and JSON import (HMAC-SHA256 of normalized title and URL tokens; HKDF info `agentkey/search/v1`; plaintext tokens are not stored). Full AutoFill stays Phase 3), Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 headers migrate on unlock — a legacy envelope's bytes stay put, and the Argon2id wrap is written into SQLite) | ⏳ |
+| 2 | Encrypted SQLite record store (✅ runtime default: `agentkey init` creates `records.sqlite`; `unlock` / `add` / `list` use it. Legacy `vault.akv` is imported read-only on unlock via `importUnlockedJSONVault` and is not rewritten. `SQLiteSyncReplica` on system sqlite3, same sync tests as in-memory `SyncReplica`. App Group / `NSFileProtectionComplete` still TODO(mac). `search_index` is maintained on add, update, tombstone delete, and JSON import (HMAC-SHA256 of normalized title and URL tokens; HKDF info `agentkey/search/v1`; plaintext tokens are not stored). `agentkey search` and MCP `search_items` return matching metadata only. Full AutoFill stays Phase 3), Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 headers migrate on unlock — a legacy envelope's bytes stay put, and the Argon2id wrap is written into SQLite) | ⏳ |
 | 3 | iPhone / iPad / Mac apps, AutoFill extension (passwords + TOTP), menu-bar quick search, import wizard | ⏳ |
 | 4 | Passkeys provider, Safari web extension, Chrome extension | ⏳ |
 | 5 | Rotation assistant, `http`/`inject`/`fill` modes, grants & revoke, remote approval on iPhone, encrypted audit | ⏳ |
@@ -256,6 +257,7 @@ Agent 可以"使用"你的密码和 API Key，但每一次释放都必须由你�
 swift build && swift test
 ./Support/install-launchagent.sh      # 安装到 ~/.local/bin 并加载 LaunchAgent
 agentkey init && agentkey unlock && agentkey status
+agentkey search example.com        # 只返回元数据（id、标题、网址、类型），不打印密码。完整自动填充仍属 Phase 3。
 ```
 
 注意：Mac mini 没有内置 Touch ID，需要配对带 Touch ID 的妙控键盘，或在"系统设置 → 触控 ID 与密码"中打开 Apple Watch 解锁。
@@ -265,7 +267,7 @@ agentkey init && agentkey unlock && agentkey status
 
 Phase 1 ✅ Mac 核心 + Agent 通道 · Phase 1.5 ✅ 迁移导入、保险库体检与清理计划、同步模型（三方合并）·
 Phase 1.6 ✅ 零外部服务：家庭节点 + 点对点同步、二维码配对、撤销 + 密钥轮换、加密离线备份（Bonjour 待 Mac 验证）·
-Phase 2：加密 SQLite 记录库（✅ 运行时默认是 `records.sqlite`：`init` 创建，`unlock` / `add` / `list` 使用；旧 `vault.akv` 在解锁时只读导入且不改源文件；`SQLiteSyncReplica` 与内存 `SyncReplica` 同测；App Group / Data Protection 仍为 TODO(mac)；`search_index` 在写入、更新、墓碑删除和 JSON 导入时维护（标题/URL token 的 HMAC-SHA256，HKDF info `agentkey/search/v1`，不存明文 token）；完整 AutoFill 仍属 Phase 3）、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 头解锁时迁到 SQLite，信封字节保持不变）·
+Phase 2：加密 SQLite 记录库（✅ 运行时默认是 `records.sqlite`：`init` 创建，`unlock` / `add` / `list` 使用；旧 `vault.akv` 在解锁时只读导入且不改源文件；`SQLiteSyncReplica` 与内存 `SyncReplica` 同测；App Group / Data Protection 仍为 TODO(mac)；`search_index` 在写入、更新、墓碑删除和 JSON 导入时维护（标题/URL token 的 HMAC-SHA256，HKDF info `agentkey/search/v1`，不存明文 token）；`agentkey search` 与 MCP `search_items` 只返回匹配元数据。完整自动填充仍属 Phase 3）、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 头解锁时迁到 SQLite，信封字节保持不变）·
 Phase 3：iPhone / iPad / Mac App、自动填充扩展、菜单栏快速搜索 · Phase 4：通行密钥、Safari / Chrome 扩展 ·
 Phase 5：轮换助手、`http` 模式、iPhone 远程审批。
 
