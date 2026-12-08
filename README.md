@@ -200,7 +200,7 @@ Set the client's tool timeout ≥ 90 s — approvals wait up to 60 s.
 | 1.5 | Importers, vault health + cleanup plans, sync model (Lamport, tombstones, 3-way merge) | ✅ v0.2 |
 | 1.6 | No external services: home-node + P2P sync (Noise XX, QR pairing, revocation + key rotation), encrypted backup, `device`/`sync`/`backup` CLI; CloudKit demoted to an off-by-default legacy module | ✅ v0.3 (Bonjour discovery: Mac runtime validation pending) |
 | 1.7 | NAT traversal: STUN, candidate racing, BEP 44 DHT rendezvous, manual signalling, UDP hole punching + reliable UDP stream, `net probe` | ✅ (live STUN/DHT: Mac validation pending) |
-| 2 | Encrypted SQLite record store, Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 vaults migrate on unlock) | ⏳ |
+| 2 | Encrypted SQLite record store (✅ `SQLiteSyncReplica` on system sqlite3; same sync tests as in-memory `SyncReplica`; one-shot import from an unlocked `vault.akv` that does not modify the source. App Group / `NSFileProtectionComplete` still TODO(mac). `search_index` is created and left empty until AutoFill), Bonjour discovery + Multipeer, iOS background sync, QR scanner UI, Secure Enclave unlock, signed app + App Group. Argon2id vault/backup KDF is in (64 MiB, t=3, p=4; PBKDF2 vaults migrate on unlock) | ⏳ |
 | 3 | iPhone / iPad / Mac apps, AutoFill extension (passwords + TOTP), menu-bar quick search, import wizard | ⏳ |
 | 4 | Passkeys provider, Safari web extension, Chrome extension | ⏳ |
 | 5 | Rotation assistant, `http`/`inject`/`fill` modes, grants & revoke, remote approval on iPhone, encrypted audit | ⏳ |
@@ -250,7 +250,7 @@ agentkey init && agentkey unlock && agentkey status
 
 Phase 1 ✅ Mac 核心 + Agent 通道 · Phase 1.5 ✅ 迁移导入、保险库体检与清理计划、同步模型（三方合并）·
 Phase 1.6 ✅ 零外部服务：家庭节点 + 点对点同步、二维码配对、撤销 + 密钥轮换、加密离线备份（Bonjour 待 Mac 验证）·
-Phase 2：加密 SQLite 记录库、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 库解锁时迁移）·
+Phase 2：加密 SQLite 记录库（✅ `SQLiteSyncReplica`，与内存 `SyncReplica` 同测；可从已解锁的 `vault.akv` 一次性导入且不改源文件；App Group / Data Protection 仍为 TODO(mac)；`search_index` 只建表，AutoFill 属 Phase 3）、Bonjour 自动发现 + Multipeer、iOS 后台同步、Secure Enclave 快速解锁（Argon2id 口令派生已落地：64 MiB，t=3，p=4；旧 PBKDF2 库解锁时迁移）·
 Phase 3：iPhone / iPad / Mac App、自动填充扩展、菜单栏快速搜索 · Phase 4：通行密钥、Safari / Chrome 扩展 ·
 Phase 5：轮换助手、`http` 模式、iPhone 远程审批。
 

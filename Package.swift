@@ -41,7 +41,12 @@ let package = Package(
                     .unsafeFlags(["-O3", "-pthread"]),
                 ],
                 linkerSettings: [.linkedLibrary("pthread")]),
-        .target(name: "AgentKeyCore", dependencies: ["CArgon2", cryptoDep],
+        // System libsqlite3 only. No ORM and no network telemetry.
+        .target(name: "CSQLite3",
+                path: "Sources/CSQLite3",
+                publicHeadersPath: "include",
+                linkerSettings: [.linkedLibrary("sqlite3")]),
+        .target(name: "AgentKeyCore", dependencies: ["CArgon2", "CSQLite3", cryptoDep],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .target(name: "AgentKeyIPC", dependencies: ["AgentKeyCore"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),

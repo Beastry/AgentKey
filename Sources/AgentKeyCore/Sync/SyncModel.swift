@@ -176,7 +176,8 @@ public enum MergeEngine {
 }
 
 /// In-memory reference implementation of the sync state machine (used by tests and as the
-/// contract the SQLite store + CKSyncEngine adapter must satisfy).
+/// contract `SQLiteSyncReplica` must satisfy). The on-disk store keeps this single merge base
+/// under `SQLiteSyncReplica.serverPeer` and adds per-peer bases plus `seq` for incremental pull.
 public final class SyncReplica: @unchecked Sendable {
     public let device: DeviceID
     public private(set) var clock = LamportClock()
@@ -247,3 +248,22 @@ public final class SyncReplica: @unchecked Sendable {
         }
     }
 }
+
+/// Surface shared by the in-memory `SyncReplica` and `SQLiteSyncReplica`.
+/// Sync tests drive either backend through this protocol.
+public protocol SyncReplicaDriving: AnyObject {
+    var device: DeviceID { get }
+    var records: [UUID: (item: VaultItem?, meta: RecordMeta)] { get }
+    var base: [UUID: (item: VaultItem?, stamp: Stamp)] { get }
+    var pending: Set<UUID> { get }
+    var conflicts: [UUID: [MergeConflict]] { get }
+    func item(_ id: UUID) -> VaultItem?
+    var liveItems: [VaultItem] { get }
+    func write(_ item: VaultItem)
+    func delete(_ id: UUID)
+    func outgoing() throws -> [SyncRecord]
+    func didSave(_ rec: SyncRecord) throws
+    func receive(_ rec: SyncRecord) throws
+}
+
+extension SyncReplica: SyncReplicaDriving {}
